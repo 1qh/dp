@@ -102,19 +102,31 @@ def excess_field(path: Path, sigma: float = BACKGROUND_SIGMA) -> np.ndarray:
     to be estimated wider than the blob for the defect to stand out at all.
 
 
+    Taken one CHANNEL at a time and reduced as it goes: the whole-image form built the values, the
+    background and the deviation as three separate arrays of every channel at once, which is most of
+    a gigabyte for one frame and the reason a confirmation pass was slow rather than the filter.
+
+
     Returns:
         Deviation from the wider background, per pixel.
 
+    Raises:
+        ValueError: when the rendition carries no channel to measure.
+
     """
     with tifffile.TiffFile(path) as handle:
-        values = handle.pages[0].asarray().astype(np.float32)
-    background = np.stack(
-        [ndimage.gaussian_filter(values[..., c], sigma=sigma) for c in range(values.shape[-1])],
-        axis=-1,
-    )
-    deviation = values - background
-    scale = np.maximum(np.median(np.abs(deviation), axis=(0, 1)) * MAD_TO_SIGMA, 1.0)
-    return np.max(np.abs(deviation / scale), axis=-1)
+        values = handle.pages[0].asarray()
+    worst: np.ndarray | None = None
+    for channel in range(values.shape[-1]):
+        plane = values[..., channel].astype(np.float32)
+        plane -= ndimage.gaussian_filter(plane, sigma=sigma)
+        np.abs(plane, out=plane)
+        plane /= np.maximum(np.median(plane) * MAD_TO_SIGMA, np.float32(1.0))
+        worst = plane if worst is None else np.maximum(worst, plane, out=worst)
+    if worst is None:  # pragma: no cover - a rendition always carries a channel
+        msg = f"{path.name}: carries no channel to measure"
+        raise ValueError(msg)
+    return worst
 
 
 def grow_dense(mask: np.ndarray, density: int = DENSITY) -> np.ndarray:

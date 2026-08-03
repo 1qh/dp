@@ -5,9 +5,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import tifffile
+from scipy import ndimage
 
 from dp.mapping import Thresholds, accumulate, confirm, excess_field, groups, grow_dense
-from dp.mosaic import frame_signs, phases, plane_deviation, plane_residual
+from dp.mosaic import frame_signs, median_of_eight, phases, plane_deviation, plane_residual
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -243,3 +244,47 @@ def test_accumulation_does_not_depend_on_how_the_frames_are_shared_out(tmp_path:
     shared, frames_many = accumulate(paths, workers=3)
     assert frames_one == frames_many == len(paths)
     assert np.array_equal(serial, shared)
+
+
+def test_the_median_network_agrees_with_a_general_median() -> None:
+    """Median of eight is the mean of the fourth and fifth order statistics, however it is reached.
+
+    Ties are the case that separates a network from a partition, so the fixtures include a plane of
+    two values and a plane of one.
+
+    Mutation control: swapping any compare-exchange for a copy leaves the network unsorted and the
+    middle pair wrong.
+    """
+    rng = np.random.default_rng(13)
+    stacks = (
+        rng.normal(0, 100, (8, 60, 80)).astype(np.float32),
+        rng.integers(0, 3, (8, 60, 80)).astype(np.float32),
+        rng.integers(0, 2, (8, 40, 40)).astype(np.float32),
+        np.full((8, 20, 20), 7.0, dtype=np.float32),
+    )
+    for stack in stacks:
+        assert np.array_equal(median_of_eight(stack), np.median(stack, axis=0))
+
+
+def test_the_excess_field_reduces_channel_by_channel_without_changing_its_answer(tmp_path: Path) -> None:
+    """The whole-image form held the values, the background and the deviation at once.
+
+    The scale is the subtle half: a float32 plane has a float32 median, and taking it through a
+    Python float would divide at a different precision and move the answer off the shipped one.
+    """
+    rng = np.random.default_rng(14)
+    values = np.clip(
+        np.full((120, 160, 3), 8000, dtype=np.int32) + rng.normal(0, 60, (120, 160, 3)).astype(np.int32),
+        0,
+        65535,
+    ).astype(np.uint16)
+    path = tmp_path / "rendition.tif"
+    tifffile.imwrite(path, values)
+
+    planes = values.astype(np.float32)
+    background = np.stack([ndimage.gaussian_filter(planes[..., c], sigma=6.0) for c in range(3)], axis=-1)
+    deviation = planes - background
+    scale = np.maximum(np.median(np.abs(deviation), axis=(0, 1)) * 1.4826, 1.0)
+    whole = np.max(np.abs(deviation / scale), axis=-1)
+
+    assert np.array_equal(excess_field(path), whole)
