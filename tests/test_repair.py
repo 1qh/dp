@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from dp.repair import inpaint, repair_mosaic, repair_plane
+from dp.repair import _relax, inpaint, repair_mosaic, repair_plane
 
 RNG = np.random.default_rng(1)
 
@@ -95,3 +95,30 @@ def test_the_mosaic_repair_changes_every_site_of_a_dense_cluster() -> None:
     assert sites == int(mask.sum())
     assert int((fixed[mask] != raw[mask]).sum()) == int(mask.sum())
     assert np.array_equal(fixed[~mask], raw[~mask])
+
+
+def test_the_relaxation_reuses_its_border_instead_of_rebuilding_it() -> None:
+    """The pad-once loop must agree with the formulation that rebuilt the border every pass.
+
+    The border is the whole cost of a repair, so it is allocated once and refreshed in place. A hole
+    that TOUCHES the region edge is the case that separates the two: there the border itself moves,
+    and a buffer refreshed only in its interior would go stale.
+    """
+    rng = np.random.default_rng(7)
+    for shape in ((20, 20), (20, 20, 3), (7, 31)):
+        region = rng.normal(1000, 50, shape).astype(np.float32)
+        hole = np.zeros(shape[:2], dtype=bool)
+        hole[5:9, 5:9] = True
+        hole[0, 1] = True
+
+        fast = _relax(region.copy(), hole, 400)
+
+        slow = region.copy()
+        slow[hole] = slow[~hole].mean(axis=0)
+        width = ((1, 1), (1, 1), *((0, 0),) * (slow.ndim - 2))
+        for _ in range(400):
+            padded = np.pad(slow, width, mode="edge")
+            average = (padded[:-2, 1:-1] + padded[2:, 1:-1] + padded[1:-1, :-2] + padded[1:-1, 2:]) * 0.25
+            slow[hole] = average[hole]
+
+        assert np.array_equal(fast, slow)

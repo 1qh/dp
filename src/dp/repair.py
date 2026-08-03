@@ -249,16 +249,25 @@ def _grow(box: tuple[slice, slice], shape: tuple[int, int], margin: int = 3) -> 
 def _relax(region: np.ndarray, hole: np.ndarray, iterations: int) -> np.ndarray:
     """Drive every filled pixel toward the mean of its neighbours.
 
+    The padded buffer is allocated ONCE and refreshed in place: the loop is the whole cost of a
+    repair, and reallocating a border on every pass spent more time padding than relaxing.
+
     Returns:
         The region with the hole filled by a surface continuous with its boundary.
 
     """
     region[hole] = region[~hole].mean(axis=0)
     width = ((1, 1), (1, 1), *((0, 0),) * (region.ndim - 2))
+    padded = np.pad(region, width, mode="edge")
+    interior = padded[1:-1, 1:-1]
     for _ in range(iterations):
-        padded = np.pad(region, width, mode="edge")
         average = (padded[:-2, 1:-1] + padded[2:, 1:-1] + padded[1:-1, :-2] + padded[1:-1, 2:]) * 0.25
         region[hole] = average[hole]
+        interior[...] = region
+        padded[0, 1:-1] = region[0]
+        padded[-1, 1:-1] = region[-1]
+        padded[1:-1, 0] = region[:, 0]
+        padded[1:-1, -1] = region[:, -1]
     return region
 
 
