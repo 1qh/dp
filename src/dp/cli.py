@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 import rawpy
 
-from . import artifacts, mapping, render, repair
+from . import artifacts, mapping, maps, render, repair
+from .shoot import convert, repair_folder
 
 CROP = (12, 12)
 SIGN_FRACTION = 0.40
@@ -18,6 +19,48 @@ MIN_EXCESS = 3.0
 def _raws(directory: Path) -> list[Path]:
     patterns = ("*.ARW", "*.arw", "*.DNG", "*.dng", "*.NEF", "*.nef", "*.CR2", "*.cr2", "*.CR3", "*.cr3")
     return sorted({path for pattern in patterns for path in directory.glob(pattern)})
+
+
+def shoot(args: argparse.Namespace) -> int:
+    """Repair a shooting session: raw in, repaired mosaics out, nothing else to know.
+
+    Returns:
+        The process status.
+
+    """
+    sources = _raws(args.raws)
+    if not sources:
+        sys.stderr.write(f"no raw files under {args.raws}\n")
+        return 1
+    try:
+        mask, name = maps.load(sources[0])
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    out = args.out or args.raws.parent / f"{args.raws.name}-fixed"
+    converted = convert(args.raws, out)
+    if converted != len(sources):
+        sys.stderr.write(f"converted {converted} of {len(sources)} frames\n")
+        return 1
+    changed, frames = repair_folder(out, mask)
+    sys.stdout.write(f"ok {frames} frames repaired for {name}, {changed} sites -> {out}\n")
+    return 0
+
+
+def map_add(args: argparse.Namespace) -> int:
+    target, name = maps.add(args.map, args.reference)
+    sys.stdout.write(f"ok map for {name} -> {target}\n")
+    return 0
+
+
+def map_list(_args: argparse.Namespace) -> int:
+    rows = maps.installed()
+    if not rows:
+        sys.stdout.write(f"no maps installed under {maps.store()}\n")
+        return 0
+    for name, sites in rows:
+        sys.stdout.write(f"{name}\t{sites} sites\n")
+    return 0
 
 
 def build(args: argparse.Namespace) -> int:
@@ -130,6 +173,19 @@ def render_fix(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dp", description="find and repair damaged photosites")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_shoot = sub.add_parser("shoot", help="repair a shooting session: raw in, repaired mosaics out")
+    p_shoot.add_argument("raws", type=Path)
+    p_shoot.add_argument("-o", "--out", type=Path, default=None)
+    p_shoot.set_defaults(handler=shoot)
+
+    p_map_add = sub.add_parser("map-add", help="install a defect map for the camera that took a frame")
+    p_map_add.add_argument("map", type=Path)
+    p_map_add.add_argument("reference", type=Path)
+    p_map_add.set_defaults(handler=map_add)
+
+    p_map_list = sub.add_parser("map-list", help="show every camera with an installed map")
+    p_map_list.set_defaults(handler=map_list)
 
     p_build = sub.add_parser("build", help="accumulate sign evidence across raw frames")
     p_build.add_argument("raws", type=Path)

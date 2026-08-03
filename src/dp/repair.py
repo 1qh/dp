@@ -1,6 +1,7 @@
 # Copyright (c) dp contributors. Licensed under the MIT License.
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,23 @@ class StripLayout:
     counts: list[int]
     itemsize: int
 
+
+def _expected_strip_count(record: logging.LogRecord) -> bool:
+    """Drop the reader's complaint about the strip count the converter writes, and nothing else.
+
+    The converter records one offset per strip where the reader expects one value, so the reader
+    logs an ERROR and TRUNCATES its own view to a single strip — which is exactly why the repair
+    reads the strip tags itself rather than trusting that view. The message is therefore expected
+    and handled, while every other error this library reports still reaches the operator.
+
+    Returns:
+        False for the expected complaint, so it is dropped.
+
+    """
+    return "incorrect Strip" not in record.getMessage()
+
+
+logging.getLogger("tifffile").addFilter(_expected_strip_count)
 
 CFA_PHOTOMETRIC = 32803
 UNCOMPRESSED = 1
