@@ -1,0 +1,18 @@
+# The gate and the controls, wired to the commits. A claim in the detection ADR without a control
+# that fails when it is broken is unproven, so the controls run on every push rather than on demand.
+pre-commit:
+  parallel: false
+  commands:
+    tests:
+      skip_empty: false
+      run: uv run pytest -q
+
+pre-push:
+  parallel: false
+  commands:
+    tests:
+      skip_empty: false
+      run: uv run pytest -q
+    mutation-controls:
+      skip_empty: false
+      run: python3 ../dp-spike/mutation_controls.py
