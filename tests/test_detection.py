@@ -1,0 +1,188 @@
+# Copyright (c) dp contributors. Licensed under the MIT License.
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import numpy as np
+import tifffile
+from dp.mapping import Thresholds, confirm, excess_field, groups
+from dp.mosaic import frame_signs, phases, plane_residual
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+FRAMES = 40
+SHAPE = (64, 64)
+SITE = (20, 24)
+
+
+def scene(rng: np.random.Generator, shape: tuple[int, int] = SHAPE) -> np.ndarray:
+    """Build a frame whose CONTENT differs from the last one, which is what makes texture cancel.
+
+    A run of frames of one static subject would leave every scene edge agreeing with itself as hard
+    as a defect does, so the frames here carry a fresh gradient and fresh structure each time.
+
+    Returns:
+        One frame of synthetic sensor readout.
+
+    """
+    ys, xs = np.ogrid[: shape[0], : shape[1]]
+    angle = rng.uniform(0, 2 * np.pi)
+    ramp = np.cos(angle) * xs + np.sin(angle) * ys
+    detail = 900 * np.sin(rng.uniform(0.2, 0.9) * ramp + rng.uniform(0, 6))
+    field = 6000 + 40 * ramp + detail + rng.normal(0, 120, shape)
+    return np.clip(field, 0, 16383).astype(np.uint16)
+
+
+def test_phases_hold_one_colour_each() -> None:
+    pattern = np.zeros(SHAPE, dtype=np.uint16)
+    for index, (dy, dx) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+        pattern[dy::2, dx::2] = index + 1
+    assert [int(np.unique(plane).item()) for _dy, _dx, plane in phases(pattern)] == [1, 2, 3, 4]
+
+
+def test_sign_agreement_separates_a_defect_from_scene_texture() -> None:
+    """A damaged site departs the same way in every frame; texture does not.
+
+    Mutation control: dropping the planted lift takes the site's agreement down to the noise floor
+    the assertion measures the rest of the sensor at.
+    """
+    rng = np.random.default_rng(1)
+    total = np.zeros(SHAPE, dtype=np.int32)
+    for _ in range(FRAMES):
+        raw = scene(rng)
+        raw[SITE] = np.clip(int(raw[SITE]) + 600, 0, 16383)
+        total += frame_signs(raw, saturation=15360)
+
+    agreement = abs(int(total[SITE])) / FRAMES
+    elsewhere = np.abs(total).astype(np.float32) / FRAMES
+    elsewhere[SITE] = 0
+    assert agreement >= 0.9
+    assert float(np.percentile(elsewhere, 99)) < agreement
+
+
+def test_a_weak_defect_never_clears_a_magnitude_threshold_but_still_agrees() -> None:
+    """The reason the estimator keeps the sign and discards the magnitude.
+
+    A lift far below the frame's own noise is invisible to every per-frame threshold, so a detector
+    built on magnitude — or on how OFTEN a threshold is crossed — measures how often the scene
+    exposed the site rather than whether the site is damaged. The sign still leans, and the lean
+    accumulates.
+
+    The two rankings are OPPOSITE here, which is the whole argument: this site crosses a 3-sigma
+    per-frame threshold LESS often than 99% of undamaged sites do, so hit-counting ranks it below
+    the healthy sensor, while its sign agreement tops every site on the sensor.
+
+    Mutation control: dropping the lift takes the site's agreement into the same distribution the
+    assertion measures the rest of the sensor at, and the margin here inverts.
+    """
+    rng = np.random.default_rng(2)
+    lift, frames = 200, 400
+    total = np.zeros(SHAPE, dtype=np.int32)
+    hits = np.zeros(SHAPE, dtype=np.int32)
+    for _ in range(frames):
+        raw = scene(rng)
+        raw[SITE] = np.clip(int(raw[SITE]) + lift, 0, 16383)
+        for dy, dx, plane in phases(raw):
+            residual, scale = plane_residual(plane)
+            hits[dy::2, dx::2] += (np.abs(residual) > 3 * scale).astype(np.int32)
+        total += frame_signs(raw, saturation=15360)
+
+    hit_rate = int(hits[SITE]) / frames
+    background_rate = float(np.percentile(hits, 99)) / frames
+    agreement = abs(int(total[SITE])) / frames
+    elsewhere = np.abs(total).astype(np.float32) / frames
+    elsewhere[SITE] = 0
+
+    assert hit_rate < background_rate
+    assert agreement > float(elsewhere.max())
+
+
+def test_a_clipped_site_contributes_no_evidence() -> None:
+    """Mutation control: removing the saturation gate makes this sum equal the frame count."""
+    rng = np.random.default_rng(3)
+    saturation = 15360
+    total = np.zeros(SHAPE, dtype=np.int32)
+    for _ in range(FRAMES):
+        raw = scene(rng)
+        raw[SITE] = 16383
+        total += frame_signs(raw, saturation)
+    assert int(total[SITE]) == 0
+
+
+def rendition(path: Path, blob: tuple[int, int] | None, *, seed: int = 0, amplitude: int = 900, noise: float = 60) -> Path:
+    height, width = 96, 96
+    values = np.full((height, width, 3), 8000, dtype=np.int32)
+    if noise:
+        values += np.random.default_rng(seed).normal(0, noise, values.shape).astype(np.int32)
+    if blob is not None:
+        ys, xs = np.ogrid[:height, :width]
+        disc = (ys - blob[0]) ** 2 + (xs - blob[1]) ** 2 <= 16
+        values[disc] += amplitude
+    tifffile.imwrite(path, np.clip(values, 0, 65535).astype(np.uint16))
+    return path
+
+
+def test_excess_field_sees_a_blob_that_a_neighbour_comparison_cannot(tmp_path: Path) -> None:
+    """The scale claim: a defect in a rendition is a blob, so its own neighbours are lifted with it.
+
+    The immediate-neighbour reading is COMPUTED here rather than asserted, so the comparison is a
+    measurement of the two scales rather than a restatement of the design. This is the failure that
+    made an independent rendition scan recover zero of 119 known sites.
+    """
+    path = rendition(tmp_path / "blob.tif", (48, 48), seed=10)
+    wide = excess_field(path)
+
+    with tifffile.TiffFile(path) as handle:
+        values = handle.pages[0].asarray().astype(np.float32)
+    plane = values[..., 0]
+    padded = np.pad(plane, 1, mode="reflect")
+    stack = np.stack([
+        padded[1 + dy : 1 + dy + plane.shape[0], 1 + dx : 1 + dx + plane.shape[1]]
+        for dy in (-1, 0, 1)
+        for dx in (-1, 0, 1)
+        if (dy, dx) != (0, 0)
+    ])
+    local = plane - np.median(stack, axis=0)
+    scale = max(float(np.median(np.abs(local)) * 1.4826), 1.0)
+
+    assert float(wide[48, 48]) > 8.0
+    assert abs(float(local[48, 48]) / scale) < 3.0
+
+
+def test_groups_merges_touching_sites() -> None:
+    mask = np.zeros((32, 32), dtype=bool)
+    mask[10, 10] = mask[10, 11] = mask[11, 10] = True
+    mask[25, 25] = True
+    assert groups(mask) == 2
+
+
+def test_confirm_keeps_a_site_visible_in_only_one_rendition(tmp_path: Path) -> None:
+    """The strongest showing decides, not the typical one.
+
+    Mutation control: taking the median across renditions instead of the maximum drops this site,
+    which is the defect the map carried before the criterion was corrected — a real damaged address
+    vetoed by the frames whose content could never have exposed it.
+    """
+    signsum = np.zeros((96, 96), dtype=np.int32)
+    signsum[48, 48] = FRAMES
+    paths = [
+        rendition(tmp_path / "visible.tif", (48, 48), seed=11),
+        rendition(tmp_path / "hidden-a.tif", None, seed=12),
+        rendition(tmp_path / "hidden-b.tif", None, seed=13),
+    ]
+    limits = Thresholds(sign_fraction=0.9, min_excess=3.0, crop=(0, 0))
+    assert bool(confirm(signsum, FRAMES, paths, limits)[48, 48])
+
+
+def test_confirm_rejects_a_consistent_but_invisible_site(tmp_path: Path) -> None:
+    """Sign agreement alone is not damage: photo-response non-uniformity agrees exactly as hard.
+
+    The renditions here carry no excess anywhere, so the rejection has ONE cause rather than a
+    threshold the noise might have crossed on its own.
+    """
+    signsum = np.zeros((96, 96), dtype=np.int32)
+    signsum[48, 48] = FRAMES
+    paths = [rendition(tmp_path / f"flat-{index}.tif", None, seed=index, noise=0) for index in range(3)]
+    limits = Thresholds(sign_fraction=0.9, min_excess=3.0, crop=(0, 0))
+    assert not bool(confirm(signsum, FRAMES, paths, limits)[48, 48])

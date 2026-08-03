@@ -209,8 +209,9 @@ def _relax(region: np.ndarray, hole: np.ndarray, iterations: int) -> np.ndarray:
 
     """
     region[hole] = region[~hole].mean(axis=0)
+    width = ((1, 1), (1, 1), *((0, 0),) * (region.ndim - 2))
     for _ in range(iterations):
-        padded = np.pad(region, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        padded = np.pad(region, width, mode="edge")
         average = (padded[:-2, 1:-1] + padded[2:, 1:-1] + padded[1:-1, :-2] + padded[1:-1, 2:]) * 0.25
         region[hole] = average[hole]
     return region
