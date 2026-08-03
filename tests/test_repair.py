@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+
 from dp.repair import inpaint, repair_mosaic, repair_plane
 
 RNG = np.random.default_rng(1)
