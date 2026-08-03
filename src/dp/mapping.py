@@ -1,7 +1,9 @@
 # Copyright (c) dp contributors. Licensed under the MIT License.
 from __future__ import annotations
 
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -21,11 +23,41 @@ BACKGROUND_SIGMA = 6.0
 MAD_TO_SIGMA = 1.4826
 
 
-def accumulate(sources: list[Path], saturation: int = SATURATION) -> tuple[np.ndarray, int]:
+def _chunk_signs(job: tuple[list[Path], int]) -> tuple[np.ndarray, tuple[int, ...]]:
+    """Sum the signs of one worker's own share of the frames.
+
+    Returns:
+        The partial sum and the shape every frame in the share agreed on.
+
+    Raises:
+        ValueError: when two frames in the share disagree on shape.
+
+    """
+    paths, saturation = job
+    partial: np.ndarray | None = None
+    for path in paths:
+        signs = frame_signs(read_mosaic(path), saturation)
+        if partial is None:
+            partial = np.zeros(signs.shape, dtype=np.int32)
+        elif signs.shape != partial.shape:
+            msg = f"{path.name}: {signs.shape} differs from {partial.shape}"
+            raise ValueError(msg)
+        partial += signs
+        sys.stderr.write(".")
+        sys.stderr.flush()
+    if partial is None:  # pragma: no cover - a share is never empty
+        msg = "an empty share of frames"
+        raise ValueError(msg)
+    return partial, partial.shape
+
+
+def accumulate(sources: list[Path], saturation: int = SATURATION, workers: int | None = None) -> tuple[np.ndarray, int]:
     """Sum the per-frame sign of every site across a set of raw frames.
 
-    Streaming, because holding hundreds of frames of tens of megapixels to take a per-site median
-    would need tens of gigabytes. The running sum carries the same evidence in one array.
+    Each worker STREAMS its own share and returns one partial sum, so the memory stays a handful of
+    frames rather than the whole set — holding hundreds of frames at once would need tens of
+    gigabytes. A sum does not care in what order it is taken, so the result is the same array the
+    frames would have produced one at a time.
 
 
     Returns:
@@ -35,20 +67,28 @@ def accumulate(sources: list[Path], saturation: int = SATURATION) -> tuple[np.nd
         ValueError: when the frames disagree on shape, or none were supplied.
 
     """
-    total: np.ndarray | None = None
-    for index, path in enumerate(sources, start=1):
-        raw = read_mosaic(path)
-        signs = frame_signs(raw, saturation)
-        if total is None:
-            total = np.zeros(raw.shape, dtype=np.int32)
-        elif signs.shape != total.shape:
-            msg = f"{path.name}: {signs.shape} differs from {total.shape}"
-            raise ValueError(msg)
-        total += signs
-        if index % 10 == 0 or index == len(sources):
-            sys.stderr.write(f"{index}/{len(sources)} frames\n")
-            sys.stderr.flush()
-    if total is None:
+    if not sources:
+        msg = "no frames supplied"
+        raise ValueError(msg)
+    count = workers or min(len(sources), os.cpu_count() or 1)
+    shares = [(sources[index::count], saturation) for index in range(count)]
+    shares = [share for share in shares if share[0]]
+    if len(shares) == 1:
+        total, _shape = _chunk_signs(shares[0])
+        sys.stderr.write("\n")
+        return total, len(sources)
+    total = None
+    with ProcessPoolExecutor(max_workers=len(shares)) as pool:
+        for partial, shape in pool.map(_chunk_signs, shares):
+            if total is None:
+                total = partial
+            elif shape != total.shape:
+                msg = f"frames disagree on shape: {shape} against {total.shape}"
+                raise ValueError(msg)
+            else:
+                total += partial
+    sys.stderr.write("\n")
+    if total is None:  # pragma: no cover - shares are non-empty
         msg = "no frames supplied"
         raise ValueError(msg)
     return total, len(sources)

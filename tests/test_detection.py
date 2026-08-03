@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import tifffile
 
-from dp.mapping import Thresholds, confirm, excess_field, groups, grow_dense
-from dp.mosaic import frame_signs, phases, plane_residual
+from dp.mapping import Thresholds, accumulate, confirm, excess_field, groups, grow_dense
+from dp.mosaic import frame_signs, phases, plane_deviation, plane_residual
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -210,3 +210,36 @@ def test_growth_leaves_an_isolated_defect_alone() -> None:
     mask = np.zeros((64, 64), dtype=bool)
     mask[30, 30] = True
     assert int(grow_dense(mask).sum()) == 1
+
+
+def test_the_sign_path_matches_the_full_residual_without_computing_a_scale() -> None:
+    """The scale costs a second median over the same stack, and the sign path never reads it.
+
+    Mutation control: returning something other than the deviation makes this differ from the
+    formulation that computes both.
+    """
+    rng = np.random.default_rng(11)
+    for shape in ((64, 96), (201, 303)):
+        plane = rng.integers(0, 16000, shape).astype(np.uint16)
+        full, _scale = plane_residual(plane)
+        assert np.array_equal(plane_deviation(plane), full)
+
+
+def test_accumulation_does_not_depend_on_how_the_frames_are_shared_out(tmp_path: Path) -> None:
+    """A sum is order-independent, so splitting the frames across workers changes nothing.
+
+    Mutation control: dropping a share, or adding one twice, moves the total off the serial answer.
+    """
+    rng = np.random.default_rng(12)
+    paths = []
+    for index in range(6):
+        raw = scene(rng)
+        raw[SITE] = np.clip(int(raw[SITE]) + 600, 0, 16383)
+        path = tmp_path / f"{index}.tif"
+        tifffile.imwrite(path, raw)
+        paths.append(path)
+
+    serial, frames_one = accumulate(paths, workers=1)
+    shared, frames_many = accumulate(paths, workers=3)
+    assert frames_one == frames_many == len(paths)
+    assert np.array_equal(serial, shared)

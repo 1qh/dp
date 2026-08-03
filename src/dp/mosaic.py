@@ -45,6 +45,22 @@ def neighbour_stack(plane: np.ndarray) -> np.ndarray:
     return np.stack([padded[1 + dy : 1 + dy + height, 1 + dx : 1 + dx + width] for dy, dx in NEIGHBOUR_OFFSETS])
 
 
+def plane_deviation(plane: np.ndarray) -> np.ndarray:
+    """Signed deviation from the same-phase local median.
+
+    Kept separate from the scale because the SIGN path never needs one: computing a robust scale
+    costs a second median over the same eight-deep stack, and a build that only wants which way each
+    site leans was paying for it on every frame and discarding it.
+
+
+    Returns:
+        The signed deviation from the local median.
+
+    """
+    stack = neighbour_stack(plane)
+    return plane.astype(np.float32) - np.median(stack, axis=0)
+
+
 def plane_residual(plane: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Signed deviation from the same-phase local median, and a robust scale for it.
 
@@ -73,7 +89,7 @@ def frame_signs(raw: np.ndarray, saturation: int) -> np.ndarray:
     """
     signs = np.zeros(raw.shape, dtype=np.int8)
     for dy, dx, plane in phases(raw):
-        residual, _ = plane_residual(plane)
+        residual = plane_deviation(plane)
         signs[dy::2, dx::2] = np.sign(residual).astype(np.int8)
     signs[raw >= saturation] = 0
     return signs
