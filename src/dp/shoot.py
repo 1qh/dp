@@ -18,11 +18,25 @@ from concurrent.futures import (
 from typing import TYPE_CHECKING
 
 import numpy as np
+import tifffile
 
-from .repair import patch_dng
+from .repair import PlanePlan, cropped, mosaic_page, patch_dng, plan
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def mosaic_shape(path: Path) -> tuple[int, int]:
+    """Read the mosaic's own dimensions, which decide the shape of the map the repair applies.
+
+    Returns:
+        The mosaic page's height and width.
+
+    """
+    with tifffile.TiffFile(path) as handle:
+        page = mosaic_page(handle)
+        return (int(page.imagelength), int(page.imagewidth))
+
 
 CONVERTER = "dnglab"
 FLAGS = ("--embed-raw", "false", "--dng-preview", "false", "-c", "uncompressed", "-r")
@@ -48,19 +62,35 @@ def convert(raws: Path, out: Path) -> int:
 
 
 _MASK: np.ndarray | None = None
+_PLAN: tuple[PlanePlan, ...] | None = None
 
 
-def _load_mask(path: Path) -> None:
-    """Hold the map in the worker, so a 24-megapixel array crosses the boundary once per worker."""
-    global _MASK  # ruff: ignore[global-statement] - a worker's one piece of state, set once at start-up
+def _start_worker(path: Path, shape: tuple[int, int]) -> None:
+    """Load the map and settle the geometry ONCE, before the worker sees a frame.
+
+    The map is far larger than the message that names a frame, and the geometry it decides — which
+    sites are damaged, which no pair can serve, where the clusters to fill sit — is the same for
+    every frame of one shape. Both belong to start-up rather than to each task.
+    """
+    global _MASK, _PLAN  # ruff: ignore[global-statement] - a worker's state, set once at start-up
     _MASK = np.load(path)["mask"]
+    _PLAN = plan(cropped(_MASK, shape))
 
 
 def _patch_one(path: Path) -> int:
-    if _MASK is None:  # pragma: no cover - a worker always starts with the map loaded
+    """Patch one frame against the geometry the worker already holds.
+
+    Returns:
+        How many values the frame's repair changed.
+
+    Raises:
+        RuntimeError: when the worker was started without a map.
+
+    """
+    if _MASK is None or _PLAN is None:  # pragma: no cover - a worker always starts loaded
         msg = "the worker holds no map"
         raise RuntimeError(msg)
-    _sites, count = patch_dng(path, _MASK)
+    _sites, count = patch_dng(path, _MASK, _PLAN)
     return count
 
 
@@ -79,10 +109,11 @@ def repair_folder(folder: Path, mask_path: Path, workers: int | None = None) -> 
     paths = sorted(folder.glob("*.dng"))
     if not paths:
         return 0, 0
+    shape = mosaic_shape(paths[0])
     count = workers or min(len(paths), os.cpu_count() or 1)
     if count == 1:
-        _load_mask(mask_path)
+        _start_worker(mask_path, shape)
         return sum(_patch_one(path) for path in paths), len(paths)
-    with ProcessPoolExecutor(max_workers=count, initializer=_load_mask, initargs=(mask_path,)) as pool:
+    with ProcessPoolExecutor(max_workers=count, initializer=_start_worker, initargs=(mask_path, shape)) as pool:
         changed = sum(pool.map(_patch_one, paths))
     return changed, len(paths)

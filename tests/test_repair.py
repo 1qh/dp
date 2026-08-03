@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from dp.repair import _relax, inpaint, repair_mosaic, repair_plane
+from dp.repair import _relax, inpaint, plan, repair_mosaic, repair_plane
 
 RNG = np.random.default_rng(1)
 
@@ -122,3 +122,27 @@ def test_the_relaxation_reuses_its_border_instead_of_rebuilding_it() -> None:
             slow[hole] = average[hole]
 
         assert np.array_equal(fast, slow)
+
+
+def test_the_planned_geometry_repairs_exactly_as_the_per_frame_form_does() -> None:
+    """Which sites are damaged, which no pair can serve, and where the clusters sit are map-only.
+
+    A shoot applies ONE map to hundreds of frames, so the geometry is settled once. The uint16 round
+    trip the fill performs is part of the answer, which is why both paths run through the same fill
+    rather than one of them relaxing in float.
+
+    Mutation control: planning from a different map makes the two disagree.
+    """
+    rng = np.random.default_rng(21)
+    raw = rng.integers(0, 16000, (60, 80)).astype(np.uint16)
+    mask = np.zeros(raw.shape, dtype=bool)
+    mask[20:29, 20:29] = True
+    mask[40, 50] = True
+    raw[mask] = 15000
+
+    planned, sites_a = repair_mosaic(raw, mask, plan(mask))
+    direct, sites_b = repair_mosaic(raw, mask)
+
+    assert sites_a == sites_b == int(mask.sum())
+    assert np.array_equal(planned, direct)
+    assert not np.array_equal(planned[mask], raw[mask])

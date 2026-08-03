@@ -15,6 +15,79 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanePlan:
+    """What one colour phase's repair looks like, decided by the map and nothing else."""
+
+    offset: tuple[int, int]
+    sites: tuple[np.ndarray, np.ndarray]
+    damaged: np.ndarray
+    unserved: np.ndarray
+    regions: tuple[tuple[np.ndarray, tuple[slice, slice]], ...]
+
+
+def _regions(damaged: np.ndarray) -> tuple[tuple[np.ndarray, tuple[slice, slice]], ...]:
+    """Where each cluster to fill sits, and which of its pixels are the hole.
+
+    Returns:
+        One entry per fillable cluster.
+
+    """
+    labels, _count = ndimage.label(damaged)
+    found = []
+    for index, box in enumerate(ndimage.find_objects(labels), start=1):
+        window = _grow(box, damaged.shape)
+        hole = labels[window] == index
+        if not hole.all():
+            found.append((hole, window))
+    return tuple(found)
+
+
+def cropped(mask: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Crop the map to what the mosaic sees, since a converter may carry a wider frame than the sensor.
+
+    Returns:
+        The map cropped, or padded with clear sites, to the mosaic's own shape.
+
+    """
+    window = np.zeros(shape, dtype=bool)
+    height, width = min(shape[0], mask.shape[0]), min(shape[1], mask.shape[1])
+    window[:height, :width] = mask[:height, :width]
+    return window
+
+
+def plan(mask: np.ndarray) -> tuple[PlanePlan, ...]:
+    """Work out everything the map alone decides, once, rather than per frame.
+
+    Which sites are damaged, which of them no undamaged pair can serve, and where the clusters that
+    need filling sit are all properties of the MAP — identical for every frame it is applied to.
+    Recomputing them per frame was over a third of a repair, and a shoot applies one map to hundreds.
+
+
+    Returns:
+        One entry per colour phase that carries any damage.
+
+    """
+    plans = []
+    for dy in (0, 1):
+        for dx in (0, 1):
+            damaged = np.ascontiguousarray(mask[dy::2, dx::2])
+            if not damaged.any():
+                continue
+            _values, unserved = repair_plane(np.zeros(damaged.shape, dtype=np.float32), damaged)
+            regions = _regions(unserved) if unserved.any() else ()
+            plans.append(
+                PlanePlan(
+                    offset=(dy, dx),
+                    sites=np.nonzero(damaged),
+                    damaged=damaged,
+                    unserved=unserved,
+                    regions=regions,
+                ),
+            )
+    return tuple(plans)
+
+
+@dataclass(frozen=True, slots=True)
 class StripLayout:
     """Where each strip of pixel data lives in the file."""
 
@@ -43,9 +116,14 @@ logging.getLogger("tifffile").addFilter(_expected_strip_count)
 CFA_PHOTOMETRIC = 32803
 UNCOMPRESSED = 1
 SAME_PHASE_DIRECTIONS = ((0, 2), (2, 0), (2, 2), (2, -2))
+RELAX_ITERATIONS = 400
 
 
-def repair_plane(plane: np.ndarray, damaged: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def repair_plane(
+    plane: np.ndarray,
+    damaged: np.ndarray,
+    sites: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Replace each damaged site with the mean of its least-varying same-colour pair.
 
     Averaging ACROSS an edge is what makes a repair visible, so the pair that disagrees least is
@@ -62,7 +140,7 @@ def repair_plane(plane: np.ndarray, damaged: np.ndarray) -> tuple[np.ndarray, np
     """
     out = plane.astype(np.float32)
     unserved = np.zeros(plane.shape, dtype=bool)
-    ys, xs = np.nonzero(damaged)
+    ys, xs = np.nonzero(damaged) if sites is None else sites
     for y, x in zip(ys, xs, strict=True):
         best = _narrowest_pair(plane, damaged, int(y), int(x))
         if best is None:
@@ -95,7 +173,11 @@ def _narrowest_pair(plane: np.ndarray, damaged: np.ndarray, y: int, x: int) -> f
     return best
 
 
-def repair_mosaic(raw: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int]:
+def repair_mosaic(
+    raw: np.ndarray,
+    mask: np.ndarray,
+    prepared: tuple[PlanePlan, ...] | None = None,
+) -> tuple[np.ndarray, int]:
     """Apply the map to a full mosaic, one colour phase at a time.
 
     A cluster dense enough to leave a site with no undamaged same-colour pair is filled by solving
@@ -113,16 +195,14 @@ def repair_mosaic(raw: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int]:
     if mask.shape != raw.shape:
         msg = f"map is {mask.shape} but the mosaic is {raw.shape}"
         raise ValueError(msg)
+    steps = plan(mask) if prepared is None else prepared
     out = raw.astype(np.float32)
-    for dy in (0, 1):
-        for dx in (0, 1):
-            damaged = mask[dy::2, dx::2]
-            if not damaged.any():
-                continue
-            plane, unserved = repair_plane(out[dy::2, dx::2], damaged)
-            if unserved.any():
-                plane = inpaint(plane.astype(raw.dtype), unserved).astype(np.float32)
-            out[dy::2, dx::2] = plane
+    for step in steps:
+        dy, dx = step.offset
+        plane, _unserved = repair_plane(out[dy::2, dx::2], step.damaged, step.sites)
+        if step.regions:
+            plane = inpaint(plane.astype(raw.dtype), step.unserved, regions=step.regions).astype(np.float32)
+        out[dy::2, dx::2] = plane
     return np.clip(out, 0, np.iinfo(raw.dtype).max).astype(raw.dtype), int(mask.sum())
 
 
@@ -190,7 +270,7 @@ def _write_strips(path: Path, pixels: np.ndarray, layout: StripLayout) -> None:
         raise RuntimeError(msg)
 
 
-def patch_dng(path: Path, mask: np.ndarray) -> tuple[int, int]:
+def patch_dng(path: Path, mask: np.ndarray, prepared: tuple[PlanePlan, ...] | None = None) -> tuple[int, int]:
     """Repair the mosaic inside a DNG by writing its pixel bytes back where they were read.
 
     Rewriting the container to change a few hundred pixels means reconstructing the colour matrices,
@@ -219,11 +299,9 @@ def patch_dng(path: Path, mask: np.ndarray) -> tuple[int, int]:
         itemsize = np.dtype(page.dtype).itemsize
         raw = page.asarray()
 
-    window = np.zeros(shape, dtype=bool)
-    height, width = min(shape[0], mask.shape[0]), min(shape[1], mask.shape[1])
-    window[:height, :width] = mask[:height, :width]
+    window = cropped(mask, shape)
 
-    fixed, sites = repair_mosaic(raw, window)
+    fixed, sites = repair_mosaic(raw, window, prepared)
     changed = int(np.count_nonzero(fixed != raw))
     if changed == 0:
         return sites, 0
@@ -271,7 +349,12 @@ def _relax(region: np.ndarray, hole: np.ndarray, iterations: int) -> np.ndarray:
     return region
 
 
-def inpaint(image: np.ndarray, damaged: np.ndarray, iterations: int = 400) -> np.ndarray:
+def inpaint(
+    image: np.ndarray,
+    damaged: np.ndarray,
+    iterations: int = RELAX_ITERATIONS,
+    regions: tuple[tuple[np.ndarray, tuple[slice, slice]], ...] | None = None,
+) -> np.ndarray:
     """Fill a damaged region with a surface that meets its boundary exactly.
 
     A weighted average of nearby pixels is locally flat and cannot be continuous with the boundary
@@ -285,14 +368,9 @@ def inpaint(image: np.ndarray, damaged: np.ndarray, iterations: int = 400) -> np
         The image with every damaged region filled.
 
     """
-    labels, _count = ndimage.label(damaged)
     work = image.astype(np.float32)
     out = image.copy()
-    for index, box in enumerate(ndimage.find_objects(labels), start=1):
-        window = _grow(box, damaged.shape)
-        hole = labels[window] == index
-        if hole.all():
-            continue
+    for hole, window in regions if regions is not None else _regions(damaged):
         filled = _relax(work[window].copy(), hole, iterations)
         patch = out[window]
         patch[hole] = np.clip(filled[hole], 0, np.iinfo(image.dtype).max).astype(image.dtype)
