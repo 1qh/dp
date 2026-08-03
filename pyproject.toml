@@ -1,0 +1,26 @@
+[project]
+name = "dp"
+version = "0.1.0"
+description = "Detect and repair laser-damaged photosites from the sensor's own statistics"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "Lai Quang Huy" }]
+dependencies = [
+  "numpy>=2.3.4",
+  "rawpy>=0.27.0",
+  "scipy>=1.16.3",
+  "tifffile>=2026.7.22",
+  "imagecodecs>=2026.7.15",
+]
+
+[project.scripts]
+dp = "dp.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.10"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "dp"
+module-root = "src"
