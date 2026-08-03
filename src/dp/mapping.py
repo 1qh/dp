@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -74,14 +75,20 @@ def excess_field(path: Path, sigma: float = BACKGROUND_SIGMA) -> np.ndarray:
     return np.max(np.abs(deviation / scale), axis=-1)
 
 
+@dataclass(frozen=True, slots=True)
+class Thresholds:
+    """What a candidate must clear to enter the map."""
+
+    sign_fraction: float
+    min_excess: float
+    crop: tuple[int, int]
+
+
 def confirm(
     signsum: np.ndarray,
     frames: int,
     renditions: list[Path],
-    *,
-    sign_fraction: float,
-    min_excess: float,
-    crop: tuple[int, int],
+    limits: Thresholds,
 ) -> np.ndarray:
     """Keep addresses the raws call systematic AND the photographs show as visible.
 
@@ -99,16 +106,16 @@ def confirm(
         The confirmed defect map.
 
     """
-    candidate = np.abs(signsum) >= sign_fraction * frames
+    candidate = np.abs(signsum) >= limits.sign_fraction * frames
     ys, xs = np.nonzero(candidate)
-    crop_y, crop_x = crop
+    crop_y, crop_x = limits.crop
     scores = np.zeros((len(renditions), len(ys)), dtype=np.float32)
     for row, path in enumerate(renditions):
         field = excess_field(path)
         ry, rx = ys - crop_y, xs - crop_x
         inside = (ry >= 0) & (rx >= 0) & (ry < field.shape[0]) & (rx < field.shape[1])
         scores[row, inside] = field[ry[inside], rx[inside]]
-    keep = scores.max(axis=0) >= min_excess
+    keep = scores.max(axis=0) >= limits.min_excess
 
     final = np.zeros(signsum.shape, dtype=bool)
     final[ys[keep], xs[keep]] = True

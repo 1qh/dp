@@ -14,7 +14,7 @@ MAD_TO_SIGMA = 1.4826
 
 
 def read_mosaic(path: Path) -> np.ndarray:
-    """The undemosaiced sensor readout, exactly as the file stores it.
+    """Read the sensor readout undemosaiced, exactly as the file stores it.
 
     Returns:
         The undemosaiced sensor readout.

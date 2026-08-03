@@ -187,6 +187,35 @@ def patch_dng(path: Path, mask: np.ndarray) -> tuple[int, int]:
     return sites, changed
 
 
+def _grow(box: tuple[slice, slice], shape: tuple[int, int], margin: int = 3) -> tuple[slice, slice]:
+    """Widen a region's box so the relaxation sees the boundary it has to meet.
+
+    Returns:
+        The widened row and column slices.
+
+    """
+    rows, cols = box
+    return (
+        slice(max(rows.start - margin, 0), min(rows.stop + margin, shape[0])),
+        slice(max(cols.start - margin, 0), min(cols.stop + margin, shape[1])),
+    )
+
+
+def _relax(region: np.ndarray, hole: np.ndarray, iterations: int) -> np.ndarray:
+    """Drive every filled pixel toward the mean of its neighbours.
+
+    Returns:
+        The region with the hole filled by a surface continuous with its boundary.
+
+    """
+    region[hole] = region[~hole].mean(axis=0)
+    for _ in range(iterations):
+        padded = np.pad(region, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        average = (padded[:-2, 1:-1] + padded[2:, 1:-1] + padded[1:-1, :-2] + padded[1:-1, 2:]) * 0.25
+        region[hole] = average[hole]
+    return region
+
+
 def inpaint(image: np.ndarray, damaged: np.ndarray, iterations: int = 400) -> np.ndarray:
     """Fill a damaged region with a surface that meets its boundary exactly.
 
@@ -204,21 +233,13 @@ def inpaint(image: np.ndarray, damaged: np.ndarray, iterations: int = 400) -> np
     labels, _count = ndimage.label(damaged)
     work = image.astype(np.float32)
     out = image.copy()
-    margin = 3
     for index, box in enumerate(ndimage.find_objects(labels), start=1):
-        rows, cols = box
-        y0, y1 = max(rows.start - margin, 0), min(rows.stop + margin, damaged.shape[0])
-        x0, x1 = max(cols.start - margin, 0), min(cols.stop + margin, damaged.shape[1])
-        region = work[y0:y1, x0:x1].copy()
-        hole = labels[y0:y1, x0:x1] == index
+        window = _grow(box, damaged.shape)
+        hole = labels[window] == index
         if hole.all():
             continue
-        region[hole] = region[~hole].mean(axis=0)
-        for _ in range(iterations):
-            padded = np.pad(region, ((1, 1), (1, 1), (0, 0)), mode="edge")
-            average = (padded[:-2, 1:-1] + padded[2:, 1:-1] + padded[1:-1, :-2] + padded[1:-1, 2:]) * 0.25
-            region[hole] = average[hole]
-        window = out[y0:y1, x0:x1]
-        window[hole] = np.clip(region[hole], 0, np.iinfo(image.dtype).max).astype(image.dtype)
-        out[y0:y1, x0:x1] = window
+        filled = _relax(work[window].copy(), hole, iterations)
+        patch = out[window]
+        patch[hole] = np.clip(filled[hole], 0, np.iinfo(image.dtype).max).astype(image.dtype)
+        out[window] = patch
     return out

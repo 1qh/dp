@@ -34,7 +34,7 @@ def badpixels_filename(make: str, model: str) -> str:
 
 
 def write_badpixels(mask: np.ndarray, path: Path, *, with_time: bool = False) -> int:
-    """The defect list as a sidecar, in one of the two documented line forms.
+    """Write the defect list as a sidecar, in one of the two documented line forms.
 
     dcraw documents `column row unix-time`, with `0` when the time of death is unknown; RawTherapee
     documents `x y`. The forms disagree, so the caller states which contract it wants — a file
@@ -76,7 +76,7 @@ def bayer_phase(pattern: np.ndarray, colour_desc: bytes | str = b"RGBG") -> int:
 
 
 def fix_bad_pixels_list(mask: np.ndarray, phase: int) -> bytes:
-    """The FixBadPixelsList opcode payload, big-endian as the specification requires.
+    """Encode the FixBadPixelsList payload, big-endian as the specification requires.
 
     Returns:
         The opcode payload.

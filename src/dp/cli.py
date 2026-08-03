@@ -42,9 +42,7 @@ def confirm(args: argparse.Namespace) -> int:
         data["signsum"],
         int(data["frames"]),
         picks,
-        sign_fraction=args.sign_fraction,
-        min_excess=args.min_excess,
-        crop=CROP,
+        mapping.Thresholds(sign_fraction=args.sign_fraction, min_excess=args.min_excess, crop=CROP),
     )
     np.savez_compressed(args.out, mask=mask)
     sys.stdout.write(f"ok {int(mask.sum())} sites in {mapping.groups(mask)} groups -> {args.out}\n")
