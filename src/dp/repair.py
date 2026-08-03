@@ -27,40 +27,63 @@ UNCOMPRESSED = 1
 SAME_PHASE_DIRECTIONS = ((0, 2), (2, 0), (2, 2), (2, -2))
 
 
-def repair_plane(plane: np.ndarray, damaged: np.ndarray) -> np.ndarray:
+def repair_plane(plane: np.ndarray, damaged: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Replace each damaged site with the mean of its least-varying same-colour pair.
 
     Averaging ACROSS an edge is what makes a repair visible, so the pair that disagrees least is
     the one used — it is the direction in which the scene is changing least at that site.
 
+    A donor that is itself damaged is refused, so inside a dense cluster no pair survives and the
+    site cannot be served here at all. Those sites are REPORTED rather than silently left alone,
+    because a skip in the densest part of a defect is a skip exactly where it is most visible.
+
 
     Returns:
-        The plane with every damaged site replaced.
+        The plane with every servable site replaced, and the sites no pair could serve.
 
     """
     out = plane.astype(np.float32)
-    height, width = plane.shape
+    unserved = np.zeros(plane.shape, dtype=bool)
     ys, xs = np.nonzero(damaged)
     for y, x in zip(ys, xs, strict=True):
-        best: float | None = None
-        narrowest = np.inf
-        for dy, dx in SAME_PHASE_DIRECTIONS:
-            ay, ax, by, bx = y - dy, x - dx, y + dy, x + dx
-            inside = 0 <= ay < height and 0 <= ax < width and 0 <= by < height and 0 <= bx < width
-            if not inside or damaged[ay, ax] or damaged[by, bx]:
-                continue
-            first, second = float(plane[ay, ax]), float(plane[by, bx])
-            gap = abs(first - second)
-            if gap < narrowest:
-                narrowest = gap
-                best = (first + second) * 0.5
-        if best is not None:
+        best = _narrowest_pair(plane, damaged, int(y), int(x))
+        if best is None:
+            unserved[y, x] = True
+        else:
             out[y, x] = best
-    return out
+    return out, unserved
+
+
+def _narrowest_pair(plane: np.ndarray, damaged: np.ndarray, y: int, x: int) -> float | None:
+    """Mean of the same-colour pair that disagrees least, or nothing when no pair is undamaged.
+
+    Returns:
+        The replacement value, or None when every candidate donor is itself damaged.
+
+    """
+    height, width = plane.shape
+    best: float | None = None
+    narrowest = np.inf
+    for dy, dx in SAME_PHASE_DIRECTIONS:
+        ay, ax, by, bx = y - dy, x - dx, y + dy, x + dx
+        inside = 0 <= ay < height and 0 <= ax < width and 0 <= by < height and 0 <= bx < width
+        if not inside or damaged[ay, ax] or damaged[by, bx]:
+            continue
+        first, second = float(plane[ay, ax]), float(plane[by, bx])
+        gap = abs(first - second)
+        if gap < narrowest:
+            narrowest = gap
+            best = (first + second) * 0.5
+    return best
 
 
 def repair_mosaic(raw: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int]:
     """Apply the map to a full mosaic, one colour phase at a time.
+
+    A cluster dense enough to leave a site with no undamaged same-colour pair is filled by solving
+    Laplace's equation over that plane instead, which needs only a boundary and therefore has an
+    answer whatever the cluster's size.
+
 
     Returns:
         The repaired mosaic and the number of sites considered.
@@ -76,8 +99,12 @@ def repair_mosaic(raw: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int]:
     for dy in (0, 1):
         for dx in (0, 1):
             damaged = mask[dy::2, dx::2]
-            if damaged.any():
-                out[dy::2, dx::2] = repair_plane(out[dy::2, dx::2], damaged)
+            if not damaged.any():
+                continue
+            plane, unserved = repair_plane(out[dy::2, dx::2], damaged)
+            if unserved.any():
+                plane = inpaint(plane.astype(raw.dtype), unserved).astype(np.float32)
+            out[dy::2, dx::2] = plane
     return np.clip(out, 0, np.iinfo(raw.dtype).max).astype(raw.dtype), int(mask.sum())
 
 

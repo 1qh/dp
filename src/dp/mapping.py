@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 SATURATION = 15360
+DENSITY = 10
+DENSITY_WINDOW = 5
 BACKGROUND_SIGMA = 6.0
 MAD_TO_SIGMA = 1.4826
 
@@ -73,6 +75,34 @@ def excess_field(path: Path, sigma: float = BACKGROUND_SIGMA) -> np.ndarray:
     deviation = values - background
     scale = np.maximum(np.median(np.abs(deviation), axis=(0, 1)) * MAD_TO_SIGMA, 1.0)
     return np.max(np.abs(deviation / scale), axis=-1)
+
+
+def grow_dense(mask: np.ndarray, density: int = DENSITY) -> np.ndarray:
+    """Add the sites a DENSE cluster hides from the estimator, and only those.
+
+    A damaged photosite whose same-colour neighbours are also damaged departs from a neighbourhood
+    that is itself damaged, so its sign never settles and no threshold reaches it. Those sites sit
+    inside the cluster rather than beside it, which is why growth is applied where the map is
+    already dense and nowhere else: an isolated defect is one site and stays one site.
+
+    Growth runs per colour phase, because a mosaic neighbour carries a different colour and would
+    measure the wrong density entirely.
+
+
+    Returns:
+        The map with dense clusters grown by one site of their own phase.
+
+    """
+    grown = mask.copy()
+    for dy in (0, 1):
+        for dx in (0, 1):
+            plane = mask[dy::2, dx::2]
+            if not plane.any():
+                continue
+            near = ndimage.uniform_filter(plane.astype(np.float32), DENSITY_WINDOW) * DENSITY_WINDOW**2
+            wider = ndimage.binary_dilation(plane, np.ones((3, 3), dtype=bool))
+            grown[dy::2, dx::2] = plane | (wider & (near >= density))
+    return grown
 
 
 @dataclass(frozen=True, slots=True)

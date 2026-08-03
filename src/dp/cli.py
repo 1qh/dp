@@ -11,7 +11,7 @@ import rawpy
 from . import artifacts, mapping, render, repair
 
 CROP = (12, 12)
-SIGN_FRACTION = 0.60
+SIGN_FRACTION = 0.40
 MIN_EXCESS = 3.0
 
 
@@ -44,8 +44,21 @@ def confirm(args: argparse.Namespace) -> int:
         picks,
         mapping.Thresholds(sign_fraction=args.sign_fraction, min_excess=args.min_excess, crop=CROP),
     )
-    np.savez_compressed(args.out, mask=mask)
-    sys.stdout.write(f"ok {int(mask.sum())} sites in {mapping.groups(mask)} groups -> {args.out}\n")
+    return _write_map(mask, args.out)
+
+
+def _write_map(mask: np.ndarray, out: Path) -> int:
+    """Grow the dense clusters the estimator cannot see into, then write the map.
+
+    Returns:
+        The process status.
+
+    """
+    confirmed = int(mask.sum())
+    grown = mapping.grow_dense(mask)
+    np.savez_compressed(out, mask=grown)
+    summary = f"ok {confirmed} confirmed, {int(grown.sum())} grown"
+    sys.stdout.write(f"{summary}, {mapping.groups(grown)} groups -> {out}\n")
     return 0
 
 
@@ -105,7 +118,9 @@ def render_fix(args: argparse.Namespace) -> int:
         pixels = render.read_pixels(path)
         damaged = render.reachable(mask, pixels, crop=CROP, radius=args.radius)
         fixed = repair.inpaint(pixels, damaged)
-        render.write_like(path, args.outdir / path.name, fixed)
+        target = args.outdir / path.name
+        render.write_like(path, target, fixed)
+        render.correct_ifd(target)
         sys.stderr.write(f"{index}/{len(targets)} {path.name} covered={int(damaged.sum())}\n")
         sys.stderr.flush()
     sys.stdout.write(f"ok {len(targets)} renditions repaired -> {args.outdir}\n")

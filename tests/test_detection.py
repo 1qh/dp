@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import tifffile
-from dp.mapping import Thresholds, confirm, excess_field, groups
+from dp.mapping import Thresholds, confirm, excess_field, groups, grow_dense
 from dp.mosaic import frame_signs, phases, plane_residual
 
 if TYPE_CHECKING:
@@ -186,3 +186,26 @@ def test_confirm_rejects_a_consistent_but_invisible_site(tmp_path: Path) -> None
     paths = [rendition(tmp_path / f"flat-{index}.tif", None, seed=index, noise=0) for index in range(3)]
     limits = Thresholds(sign_fraction=0.9, min_excess=3.0, crop=(0, 0))
     assert not bool(confirm(signsum, FRAMES, paths, limits)[48, 48])
+
+
+def test_growth_reaches_the_sites_a_dense_cluster_hides() -> None:
+    """A damaged site among damaged neighbours never settles its sign, so no threshold reaches it.
+
+    Mutation control: dropping the density condition grows every site instead, and the isolated one
+    below gains neighbours it must not have.
+    """
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[20:31:2, 20:31:2] = True
+    mask[50, 50] = True
+
+    grown = grow_dense(mask)
+    assert int(grown.sum()) > int(mask.sum())
+    assert int(grown[44:57, 44:57].sum()) == 1
+    added = grown & ~mask
+    assert not added[44:57, 44:57].any()
+
+
+def test_growth_leaves_an_isolated_defect_alone() -> None:
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[30, 30] = True
+    assert int(grow_dense(mask).sum()) == 1

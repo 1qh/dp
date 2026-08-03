@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from dp.repair import inpaint, repair_plane
+from dp.repair import inpaint, repair_mosaic, repair_plane
 
 RNG = np.random.default_rng(1)
 
@@ -21,7 +21,7 @@ def test_repair_plane_averages_along_an_edge_rather_than_across_it() -> None:
     damaged[10, 11] = True
     plane[10, 11] = 30000
 
-    out = repair_plane(plane, damaged)
+    out, _unserved = repair_plane(plane, damaged)
     assert float(out[10, 11]) == pytest.approx(9000.0)
 
 
@@ -29,7 +29,7 @@ def test_repair_plane_leaves_undamaged_sites_untouched() -> None:
     plane = (RNG.integers(0, 16000, (16, 16))).astype(np.uint16)
     damaged = np.zeros(plane.shape, dtype=bool)
     damaged[8, 8] = True
-    out = repair_plane(plane, damaged)
+    out, _unserved = repair_plane(plane, damaged)
     assert np.array_equal(out[~damaged], plane[~damaged].astype(np.float32))
 
 
@@ -66,3 +66,31 @@ def test_inpaint_declines_a_region_with_no_boundary_to_meet() -> None:
     image = np.full((8, 8), 5000, dtype=np.uint16)
     damaged = np.ones(image.shape, dtype=bool)
     assert np.array_equal(inpaint(image, damaged), image)
+
+
+def test_a_cluster_no_donor_pair_can_serve_is_reported_and_filled() -> None:
+    """The pair-average refuses a damaged donor, so a dense cluster leaves it with no pair at all.
+
+    Mutation control: discarding the unserved report leaves the cluster's interior untouched, which
+    is a skip in the densest part of a defect — exactly where it is most visible.
+    """
+    plane = np.full((21, 21), 1000, dtype=np.uint16)
+    damaged = np.zeros(plane.shape, dtype=bool)
+    damaged[8:13, 8:13] = True
+    plane[damaged] = 40000
+
+    _out, unserved = repair_plane(plane, damaged)
+    assert int(unserved.sum()) > 0
+    assert bool(unserved[10, 10])
+
+
+def test_the_mosaic_repair_changes_every_site_of_a_dense_cluster() -> None:
+    raw = np.full((40, 40), 1200, dtype=np.uint16)
+    mask = np.zeros(raw.shape, dtype=bool)
+    mask[16:25, 16:25] = True
+    raw[mask] = 9000
+
+    fixed, sites = repair_mosaic(raw, mask)
+    assert sites == int(mask.sum())
+    assert int((fixed[mask] != raw[mask]).sum()) == int(mask.sum())
+    assert np.array_equal(fixed[~mask], raw[~mask])

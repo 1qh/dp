@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+import struct
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: metadata is copied by exiftool
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,10 @@ BACKGROUND_SIGMA = 6.0
 BUSY_MULTIPLE = 3.0
 TIGHT_RADIUS = 3
 SAMPLE_OFFSETS = ((-14, 0), (14, 0), (0, -14), (0, 14), (-10, -10), (10, 10), (-10, 10), (10, -10))
+
+TILE = (256, 256)
+EXTRA_SAMPLES = 338
+NEW_SUBFILE_TYPE = 254
 
 SKIP_TAGS = frozenset({
     "BitsPerSample",
@@ -86,10 +91,15 @@ def read_pixels(path: Path) -> np.ndarray:
     with tifffile.TiffFile(path) as handle:
         page = first_page(handle)
         codec = int(page.compression)
-        if codec != 1 and not imagecodecs.available(_CODEC_NAMES.get(codec, "")):
-            msg = f"{path.name}: compression {codec} needs a codec imagecodecs does not provide"
-            raise RuntimeError(msg)
-        return page.asarray()
+        try:
+            return page.asarray()
+        except Exception as exc:
+            name = _CODEC_NAMES.get(codec, str(codec))
+            msg = (
+                f"{path.name}: compression {codec} ({name}) did not decode "
+                f"under imagecodecs {imagecodecs.__version__}: {exc}"
+            )
+            raise RuntimeError(msg) from exc
 
 
 def write_like(source: Path, target: Path, pixels: np.ndarray) -> None:
@@ -97,6 +107,11 @@ def write_like(source: Path, target: Path, pixels: np.ndarray) -> None:
 
     A metadata tool refuses to write the tags that define a raw rendition into a file it does not
     already recognise as one, so they are written WITH the pixels; the rest is copied afterwards.
+
+    Written UNCOMPRESSED and TILED because the platform's own image pipeline — the one every
+    retouching application on it reads through — decodes neither Deflate layout of this photometric:
+    measured, a deflate file reports no dimensions at all where the uncompressed tiled one reports
+    its true size. A smaller file no application can open is not a smaller file, it is a lost one.
 
     """
     with tifffile.TiffFile(source) as handle:
@@ -111,9 +126,7 @@ def write_like(source: Path, target: Path, pixels: np.ndarray) -> None:
         pixels,
         photometric=photometric,
         planarconfig="contig",
-        compression="adobe_deflate",
-        predictor=True,
-        rowsperstrip=pixels.shape[0],
+        tile=TILE,
         extratags=extratags,
         metadata=None,
     )
@@ -198,3 +211,39 @@ def reachable(
                     np.clip(rx[picked] + dx, 0, shape[1] - 1),
                 ] = True
     return out
+
+
+def correct_ifd(path: Path) -> None:
+    """Drop ExtraSamples and restore NewSubfileType in the written file's first directory.
+
+    A writer that does not recognise the LinearRaw photometric reads three samples as one plus two
+    EXTRA, and records that: the pixels stay correct while the container describes a different
+    image, which is enough for a reader to render nothing or hang. Both tags hold four bytes or
+    fewer, so each lives inside its own twelve-byte entry and one replaces the other without moving
+    any offset in the file.
+
+    Raises:
+        RuntimeError: when the swap would change the entry count, which would move the next
+            directory pointer and every offset after it.
+
+    """
+    blob = bytearray(path.read_bytes())
+    order = "<" if blob[:2] == b"II" else ">"
+    first = struct.unpack_from(order + "I", blob, 4)[0]
+    count = struct.unpack_from(order + "H", blob, first)[0]
+    base = first + 2
+    entries = [bytes(blob[base + 12 * i : base + 12 * (i + 1)]) for i in range(count)]
+    code = lambda entry: struct.unpack_from(order + "H", entry, 0)[0]  # ruff: ignore[lambda-assignment]
+    codes = [code(e) for e in entries]
+    if EXTRA_SAMPLES not in codes:
+        return
+    entries.pop(codes.index(EXTRA_SAMPLES))
+    if NEW_SUBFILE_TYPE not in [code(e) for e in entries]:
+        entries.append(struct.pack(order + "HHII", NEW_SUBFILE_TYPE, 4, 1, 0))
+    if len(entries) != count:
+        msg = f"{path.name}: correcting the directory would change its entry count"
+        raise RuntimeError(msg)
+    entries.sort(key=code)
+    for index, entry in enumerate(entries):
+        blob[base + 12 * index : base + 12 * (index + 1)] = entry
+    path.write_bytes(bytes(blob))
