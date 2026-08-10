@@ -33,8 +33,7 @@ def shoot(args: argparse.Namespace) -> int:
         sys.stderr.write(f"no raw files under {args.raws}\n")
         return 1
     try:
-        _mask, name = maps.load(sources[0])
-        mask_path = maps.path_for(name)
+        mask_path, name = maps.locate(sources[0])
     except RuntimeError as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
@@ -44,7 +43,7 @@ def shoot(args: argparse.Namespace) -> int:
         sys.stderr.write(f"converted {converted} of {len(sources)} frames\n")
         return 1
     changed, frames = repair_folder(out, mask_path)
-    sys.stdout.write(f"ok {frames} frames repaired for {name}, {changed} sites -> {out}\n")
+    sys.stdout.write(f"ok {frames} frames repaired for {name}, {changed} values changed -> {out}\n")
     return 0
 
 

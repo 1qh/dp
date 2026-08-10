@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from dp.repair import _relax, inpaint, plan, repair_mosaic, repair_plane
 
 RNG = np.random.default_rng(1)
@@ -146,3 +145,12 @@ def test_the_planned_geometry_repairs_exactly_as_the_per_frame_form_does() -> No
     assert sites_a == sites_b == int(mask.sum())
     assert np.array_equal(planned, direct)
     assert not np.array_equal(planned[mask], raw[mask])
+
+
+def test_site_count_is_every_mapped_site_not_only_the_ones_whose_value_moved() -> None:
+    """A site whose correct fill equals its own value is still a site the map carried."""
+    raw = np.full((8, 8), 1000, dtype=np.uint16)
+    mask = np.zeros((8, 8), dtype=bool)
+    mask[4, 4] = True
+    _fixed, sites = repair_mosaic(raw, mask)
+    assert sites == 1

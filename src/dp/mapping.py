@@ -21,6 +21,7 @@ DENSITY = 10
 DENSITY_WINDOW = 5
 BACKGROUND_SIGMA = 6.0
 MAD_TO_SIGMA = 1.4826
+CHANNEL_AXES = 3
 
 
 def _chunk_signs(job: tuple[list[Path], int]) -> tuple[np.ndarray, tuple[int, ...]]:
@@ -111,11 +112,15 @@ def excess_field(path: Path, sigma: float = BACKGROUND_SIGMA) -> np.ndarray:
         Deviation from the wider background, per pixel.
 
     Raises:
-        ValueError: when the rendition carries no channel to measure.
+        ValueError: when the file has no channel axis, since a two-axis image would otherwise have
+            every COLUMN read as a channel and return a field of the wrong shape entirely.
 
     """
     with tifffile.TiffFile(path) as handle:
         values = handle.pages[0].asarray()
+    if values.ndim != CHANNEL_AXES:
+        msg = f"{path.name}: {values.ndim} axes, so its channels cannot be told from its columns"
+        raise ValueError(msg)
     worst: np.ndarray | None = None
     for channel in range(values.shape[-1]):
         plane = values[..., channel].astype(np.float32)

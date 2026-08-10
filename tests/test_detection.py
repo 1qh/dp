@@ -4,11 +4,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pytest
 import tifffile
-from scipy import ndimage
-
 from dp.mapping import Thresholds, accumulate, confirm, excess_field, groups, grow_dense
 from dp.mosaic import frame_signs, median_of_eight, phases, plane_deviation, plane_residual
+from scipy import ndimage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -288,3 +288,11 @@ def test_the_excess_field_reduces_channel_by_channel_without_changing_its_answer
     whole = np.max(np.abs(deviation / scale), axis=-1)
 
     assert np.array_equal(excess_field(path), whole)
+
+
+def test_excess_field_refuses_an_image_with_no_channel_axis(tmp_path: Path) -> None:
+    """A two-axis image would have every column read as a channel and answer the wrong shape."""
+    grey = tmp_path / "grey.tif"
+    tifffile.imwrite(grey, np.zeros((200, 300), dtype=np.uint16))
+    with pytest.raises(ValueError, match="axes"):
+        excess_field(grey)

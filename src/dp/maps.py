@@ -59,11 +59,14 @@ def path_for(name: str) -> Path:
     return store() / f"{name}{SUFFIX}"
 
 
-def load(raw: Path) -> tuple[np.ndarray, str]:
-    """Load the map belonging to the camera that took this frame.
+def locate(raw: Path) -> tuple[Path, str]:
+    """Find the map for this frame's camera WITHOUT reading it.
+
+    A caller that only needs to hand the path to a worker would otherwise load twenty-four million
+    booleans and drop them.
 
     Returns:
-        The map and the camera it belongs to.
+        Where the map lives and the camera it serves.
 
     Raises:
         RuntimeError: when no map is installed for that camera, naming the command that installs one.
@@ -74,6 +77,17 @@ def load(raw: Path) -> tuple[np.ndarray, str]:
     if not target.is_file():
         msg = f"no map for {name}\n  install one with:  dp map-add <map.npz> {raw}"
         raise RuntimeError(msg)
+    return target, name
+
+
+def load(raw: Path) -> tuple[np.ndarray, str]:
+    """Load the map belonging to the camera that took this frame.
+
+    Returns:
+        The map and the camera it belongs to.
+
+    """
+    target, name = locate(raw)
     return np.load(target)["mask"], name
 
 

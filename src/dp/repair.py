@@ -185,6 +185,11 @@ def repair_mosaic(
     answer whatever the cluster's size.
 
 
+    The site count comes from the plan rather than a fresh sum over the map, because summing
+    twenty-four million booleans per frame to report a number the plan already holds is the cost of
+    a value nobody asked to recompute.
+
+
     Returns:
         The repaired mosaic and the number of sites considered.
 
@@ -196,6 +201,7 @@ def repair_mosaic(
         msg = f"map is {mask.shape} but the mosaic is {raw.shape}"
         raise ValueError(msg)
     steps = plan(mask) if prepared is None else prepared
+    sites = sum(len(step.sites[0]) for step in steps)
     out = raw.astype(np.float32)
     for step in steps:
         dy, dx = step.offset
@@ -203,7 +209,7 @@ def repair_mosaic(
         if step.regions:
             plane = inpaint(plane.astype(raw.dtype), step.unserved, regions=step.regions).astype(np.float32)
         out[dy::2, dx::2] = plane
-    return np.clip(out, 0, np.iinfo(raw.dtype).max).astype(raw.dtype), int(mask.sum())
+    return np.clip(out, 0, np.iinfo(raw.dtype).max).astype(raw.dtype), sites
 
 
 def mosaic_page(handle: tifffile.TiffFile) -> tifffile.TiffPage:

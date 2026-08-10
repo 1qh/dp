@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
-
 from dp.artifacts import (
     badpixels_filename,
     bayer_phase,
