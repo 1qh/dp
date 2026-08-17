@@ -6,9 +6,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 import tifffile
+from scipy import ndimage
+
 from dp.mapping import Thresholds, accumulate, confirm, excess_field, groups, grow_dense
 from dp.mosaic import frame_signs, median_of_eight, phases, plane_deviation, plane_residual
-from scipy import ndimage
 
 if TYPE_CHECKING:
     from pathlib import Path

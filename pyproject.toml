@@ -15,7 +15,10 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=9.1.1"]
+dev = [
+  "pillow>=12.3.0",
+  "pytest>=9.1.1",
+]
 
 [project.scripts]
 dp = "dp.cli:main"
