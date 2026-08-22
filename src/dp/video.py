@@ -85,6 +85,21 @@ def _probe(clip: Path, keys: str) -> list[str]:
     return [line for line in done.stdout.strip().splitlines() if line]
 
 
+def geometry(clip: Path) -> Shape:
+    """Read the readout geometry without requiring the clip to name its camera.
+
+    A repaired clip is still a clip: it can be measured for damage even though the camera it came
+    from is answered by the file it was made from.
+
+    Returns:
+        The shape, with no camera named.
+
+    """
+    fields = _probe(clip, "stream=width,height,r_frame_rate")[0].split(",")
+    numerator, denominator = (int(v) for v in fields[2].split("/"))
+    return Shape(camera="", width=int(fields[0]), height=int(fields[1]), rate=str(round(numerator / denominator)))
+
+
 def identify(clip: Path) -> Shape:
     """Read the camera and readout mode from the clip itself.
 
@@ -94,19 +109,21 @@ def identify(clip: Path) -> Shape:
     Returns:
         The shape this clip was recorded in.
 
+    The camera's own name is carried in a vendor XML block that no tool writes back, so a repaired
+    clip is stamped with the writable container fields instead and either source is accepted here.
+
     Raises:
         RuntimeError: when the clip names no camera, since serving it another body's mask would
             repair addresses that describe a different sensor.
 
     """
-    fields = _probe(clip, "stream=width,height,r_frame_rate")[0].split(",")
-    width, height, rate = int(fields[0]), int(fields[1]), fields[2]
+    shape = geometry(clip)
     exif = shutil.which("exiftool")
     if exif is None:
         msg = "exiftool is not installed, so no clip can name its camera"
         raise RuntimeError(msg)
     done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-        [exif, "-s3", "-DeviceManufacturer", "-DeviceModelName", str(clip)],
+        [exif, "-s3", "-DeviceManufacturer", "-DeviceModelName", "-QuickTime:Make", "-QuickTime:Model", str(clip)],
         check=True,
         capture_output=True,
         text=True,
@@ -115,9 +132,12 @@ def identify(clip: Path) -> Shape:
     if len(parts) < CHANNELS - 1:
         msg = f"{clip.name}: names no camera, so no mask can be resolved for it"
         raise RuntimeError(msg)
-    numerator, denominator = (int(v) for v in rate.split("/"))
-    frames_per_second = round(numerator / denominator)
-    return Shape(camera=f"{parts[0].upper()} {parts[1]}", width=width, height=height, rate=str(frames_per_second))
+    return Shape(
+        camera=f"{parts[0].upper()} {parts[1]}",
+        width=shape.width,
+        height=shape.height,
+        rate=shape.rate,
+    )
 
 
 def frames(clip: Path, shape: Shape, stride: int = 1) -> Iterator[np.ndarray]:
@@ -355,8 +375,32 @@ def _carry_command(clip: Path, picture: Path, out: Path, *, rewrite_colour: bool
     ]  # fmt: skip
 
 
-def _confirm(out: Path, transfer: str) -> None:
-    """Decode a frame of the finished file and check it kept the source's transfer.
+def _stamp(source: Shape, out: Path) -> None:
+    """Write the camera's name onto the repaired file in a field that can be written.
+
+    The muxer carries tracks and not the container's metadata, and the camera's own name lives in a
+    vendor XML block no tool writes back — so a repaired clip would otherwise name no camera at all,
+    which strips the provenance from a file the operator may keep for years.
+    """
+    exif = shutil.which("exiftool")
+    if exif is None:  # pragma: no cover - the identify step already required it
+        return
+    subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [
+            exif,
+            "-q",
+            "-m",
+            "-overwrite_original",
+            f"-QuickTime:Make={source.camera.split(' ', 1)[0]}",
+            f"-QuickTime:Model={source.camera.split(' ', 1)[1]}",
+            str(out),
+        ],
+        check=False,
+    )
+
+
+def _confirm(out: Path, transfer: str, camera: str) -> None:
+    """Decode a frame of the finished file and check it kept the source's transfer and camera.
 
     Listing the streams is not enough: a corrupted sequence header still enumerates correctly and
     fails only when something tries to READ it, which is at the point of use.
@@ -377,6 +421,9 @@ def _confirm(out: Path, transfer: str) -> None:
     found = _probe(out, "stream=color_transfer")
     if not found or found[0] != transfer:
         msg = f"{out.name}: transfer is {found[0] if found else 'absent'}, not the source's {transfer}"
+        raise RuntimeError(msg)
+    if identify(out).camera != camera:
+        msg = f"{out.name}: names no camera, so nothing downstream can tell which sensor it came from"
         raise RuntimeError(msg)
 
 
@@ -487,5 +534,6 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossle
             written += 1
         writer.close()
     _carry(clip, picture, out, rewrite_colour=not lossless)
-    _confirm(out, _probe(clip, "stream=color_transfer")[0])
+    _stamp(shape, out)
+    _confirm(out, _probe(clip, "stream=color_transfer")[0], shape.camera)
     return written

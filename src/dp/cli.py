@@ -241,6 +241,34 @@ def video_fix(args: argparse.Namespace) -> int:
     return 0
 
 
+def video_check(args: argparse.Namespace) -> int:
+    """Report whether a clip still carries fixed-pattern damage, whoever repaired it.
+
+    This answers the question for a clip repaired ANYWHERE — by this tool, or by an editor's own
+    dead-pixel tool applied in a grade and exported. The detector does not care what produced the
+    file, only whether anything still holds a frame coordinate while the scene moves past it.
+
+    Returns:
+        The process status.
+
+    """
+    shape = video.geometry(args.clip)
+    evidence = video.accumulate([args.clip], shape, stride=args.stride)
+    if evidence.motion < video.MOTION_FLOOR:
+        sys.stderr.write(
+            f"the scene travelled {evidence.motion:.0f} px, under the {video.MOTION_FLOOR:.0f} px floor: "
+            f"a clip whose camera does not move cannot tell damage from content\n",
+        )
+        return 1
+    agree = evidence.lean / max(evidence.frames, 1)
+    held = int((agree >= video.CORE).sum())
+    if held:
+        sys.stderr.write(f"{args.clip.name}: {held} samples still hold their place across {evidence.frames} frames\n")
+        return 1
+    sys.stdout.write(f"ok {args.clip.name} carries no fixed-pattern damage across {evidence.frames} frames\n")
+    return 0
+
+
 def video_points(args: argparse.Namespace) -> int:
     """Write the covering point set an editor's own dead-pixel tool needs.
 
@@ -289,6 +317,11 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
     p_vbuild.add_argument("clips", type=Path, nargs="+")
     p_vbuild.add_argument("--stride", type=int, default=4)
     p_vbuild.set_defaults(handler=video_build)
+
+    p_vcheck = sub.add_parser("video-check", help="report whether a clip still carries fixed-pattern damage")
+    p_vcheck.add_argument("clip", type=Path)
+    p_vcheck.add_argument("--stride", type=int, default=4)
+    p_vcheck.set_defaults(handler=video_check)
 
     p_vpoints = sub.add_parser("video-points", help="write the point list an editor's dead-pixel tool needs")
     p_vpoints.add_argument("mode")

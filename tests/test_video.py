@@ -1,9 +1,12 @@
 # Copyright (c) dp contributors. Licensed under the MIT License.
 from __future__ import annotations
 
+import shutil
+import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the fixture clip is written by ffmpeg
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from dp.video import Shape, _carry_command, _encode, _travel, build_mask, chroma_of, cover, response
 
@@ -125,3 +128,56 @@ def test_the_compact_setting_is_opt_in(tmp_path: Path) -> None:
     command = _encode(Shape(camera="X", width=64, height=36, rate="24"), tmp_path / "x.mov", lossless=False)
     assert "lossless=1" not in " ".join(command)
     assert "hevc_videotoolbox" in command
+
+
+def _tiny_clip(path: Path) -> None:
+    """Write a two-frame clip with no camera named."""
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x36:r=24",
+            "-frames:v",
+            "2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+            "-y",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("exiftool"), reason="needs the video tools")
+def test_a_repaired_clip_still_names_the_camera_that_shot_it(tmp_path: Path) -> None:
+    """The camera's own name lives in a vendor block no tool writes back, so it is stamped elsewhere.
+
+    Without this the repaired file names no camera at all, which strips the provenance from
+    something the operator may keep for years.
+    """
+    from dp.video import _stamp, identify
+
+    clip = tmp_path / "clip.mp4"
+    _tiny_clip(clip)
+    with pytest.raises(RuntimeError, match="names no camera"):
+        identify(clip)
+    _stamp(Shape(camera="SONY ILCE-7C", width=64, height=36, rate="24"), clip)
+    assert identify(clip).camera == "SONY ILCE-7C"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs the decoder")
+def test_geometry_reads_a_clip_that_names_no_camera(tmp_path: Path) -> None:
+    """A repaired clip is still measurable for damage even when the body it came from is not named."""
+    from dp.video import geometry
+
+    clip = tmp_path / "clip.mp4"
+    _tiny_clip(clip)
+    shape = geometry(clip)
+    assert (shape.width, shape.height) == (64, 36)
+    assert shape.camera == ""
