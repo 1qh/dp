@@ -87,13 +87,41 @@ def test_travel_measures_how_far_the_scene_moved() -> None:
 
 def test_the_encoder_is_named_as_a_codec_rather_than_an_output(tmp_path: Path) -> None:
     """A codec handed over without its flag is read as the output FILENAME and the pipe dies."""
-    command = _encode(Shape(camera="X", width=64, height=36, rate="24"), tmp_path / "x.mov")
-    assert "-c:v" in command
-    assert command[command.index("-c:v") + 1] == "hevc_videotoolbox"
+    for lossless, codec in ((True, "libx265"), (False, "hevc_videotoolbox")):
+        command = _encode(Shape(camera="X", width=64, height=36, rate="24"), tmp_path / "x.mov", lossless=lossless)
+        assert "-c:v" in command, "a codec handed over without its flag is read as the output filename"
+        assert command[command.index("-c:v") + 1] == codec
 
 
 def test_the_muxer_is_asked_for_the_cameras_metadata_track() -> None:
     """The gyro track is what a stabiliser reads, and nothing downstream reports it missing."""
-    command = _carry_command(Path("/in.MP4"), Path("/pic.mov"), Path("/out.mp4"))
+    command = _carry_command(Path("/in.MP4"), Path("/pic.mov"), Path("/out.mp4"), rewrite_colour=True)
     assert any(part.endswith("/in.MP4#3") for part in command), "the metadata track must be carried"
     assert any("colortfc=STDB67" in part for part in command), "the transfer the encoder drops must be forced"
+
+
+def test_a_lossless_stream_is_muxed_without_rewriting_its_sequence_header() -> None:
+    """The muxer's colour rewrite corrupts a lossless stream, which still lists correctly and cannot be read."""
+    command = _carry_command(Path("/in.MP4"), Path("/pic.mov"), Path("/out.mp4"), rewrite_colour=False)
+    assert not any("colortfc" in part for part in command)
+    assert any(part.endswith("/pic.mov#video") for part in command)
+
+
+def test_the_lossless_encoder_carries_the_colour_itself(tmp_path: Path) -> None:
+    """It cannot be forced at mux, so it has to be declared where the stream is written."""
+    command = " ".join(_encode(Shape(camera="X", width=64, height=36, rate="24"), tmp_path / "x.mov"))
+    for part in ("colorprim=bt2020", "transfer=arib-std-b67", "colormatrix=bt2020nc"):
+        assert part in command
+
+
+def test_the_repair_is_bit_exact_by_default(tmp_path: Path) -> None:
+    """Samples this pass never repaired are the operator's own picture, so re-encoding them is a loss."""
+    command = _encode(Shape(camera="X", width=64, height=36, rate="24"), tmp_path / "x.mov")
+    assert "lossless=1" in " ".join(command)
+
+
+def test_the_compact_setting_is_opt_in(tmp_path: Path) -> None:
+    """A smaller file is a choice the operator makes, never one the tool makes for them."""
+    command = _encode(Shape(camera="X", width=64, height=36, rate="24"), tmp_path / "x.mov", lossless=False)
+    assert "lossless=1" not in " ".join(command)
+    assert "hevc_videotoolbox" in command

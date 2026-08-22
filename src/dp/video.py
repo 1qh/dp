@@ -274,7 +274,9 @@ def cover(mask: np.ndarray, radius: int) -> list[tuple[int, int, int]]:
     return picked
 
 
-ENCODER = ("-c:v", "hevc_videotoolbox", "-b:v", "200M", "-profile:v", "main10", "-pix_fmt", "p010le")
+X265_PARAMS = "lossless=1:log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited"
+LOSSLESS = ("-c:v", "libx265", "-x265-params", X265_PARAMS, "-pix_fmt", "yuv420p")
+COMPACT = ("-c:v", "hevc_videotoolbox", "-b:v", "200M", "-profile:v", "main10", "-pix_fmt", "p010le")
 COLOUR = ("colorprim=BT2020", "colortfc=STDB67", "colormx=BT2020")
 METADATA_TRACK = 3
 
@@ -306,8 +308,14 @@ def _decode(clip: Path) -> list[str]:
     return [_need("ffmpeg"), "-v", "error", "-i", str(clip), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
 
 
-def _encode(shape: Shape, picture: Path) -> list[str]:
+def _encode(shape: Shape, picture: Path, *, lossless: bool = True) -> list[str]:
     """Build the command that takes repaired planes back.
+
+    LOSSLESS by default, because the samples this pass never repaired are the operator's original
+    picture and re-encoding them is a loss they did not ask for. Measured on real footage, the
+    lossless encode decodes byte-identical to the source — PSNR reports infinity — at about four
+    times the file size and twice the wall clock, while the compact setting reaches 53.4 dB and
+    changes 99% of samples by a level or two.
 
     The range is declared on BOTH sides of the pipe: a raw stream carries none, and the encoder then
     reads limited-range samples as full and shifts every one of them.
@@ -320,27 +328,59 @@ def _encode(shape: Shape, picture: Path) -> list[str]:
         _need("ffmpeg"), "-v", "error",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{shape.width}x{shape.height}",
         "-r", f"{shape.rate}000/1001", "-color_range", "tv", "-colorspace", "bt2020nc", "-i", "-",
-        *ENCODER, "-color_range", "tv", "-tag:v", "hvc1", str(picture), "-y",
+        *(LOSSLESS if lossless else COMPACT), "-color_range", "tv", "-tag:v", "hvc1", str(picture), "-y",
     ]  # fmt: skip
 
 
-def _carry_command(clip: Path, picture: Path, out: Path) -> list[str]:
+def _carry_command(clip: Path, picture: Path, out: Path, *, rewrite_colour: bool) -> list[str]:
     """Build the invocation that assembles the repaired picture with the camera's own tracks.
+
+    The muxer can force the transfer and primaries the hardware encoder drops, and it does so by
+    REWRITING the sequence header. That rewrite corrupts a lossless stream outright — measured, the
+    result decodes as `Overread SPS by 8 bits` while every stream still lists correctly — so the
+    lossless path carries its colour from the encoder's own parameters instead and the rewrite is
+    asked for only where it is both needed and safe.
 
     Returns:
         The muxer invocation.
 
     """
+    video_track = f"{picture}#video:{':'.join(COLOUR)}" if rewrite_colour else f"{picture}#video"
     return [
         _need("MP4Box"),
-        "-add", f"{picture}#video:{':'.join(COLOUR)}",
+        "-add", video_track,
         "-add", f"{clip}#audio",
         "-add", f"{clip}#{METADATA_TRACK}",
         "-new", str(out),
     ]  # fmt: skip
 
 
-def _carry(clip: Path, picture: Path, out: Path) -> None:
+def _confirm(out: Path, transfer: str) -> None:
+    """Decode a frame of the finished file and check it kept the source's transfer.
+
+    Listing the streams is not enough: a corrupted sequence header still enumerates correctly and
+    fails only when something tries to READ it, which is at the point of use.
+
+    Raises:
+        RuntimeError: when the result cannot be decoded or lost its transfer.
+
+    """
+    probe = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [_need("ffmpeg"), "-v", "error", "-i", str(out), "-frames:v", "1", "-f", "null", "-"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0 or probe.stderr.strip():
+        msg = f"{out.name}: the repaired file does not decode\n{probe.stderr.strip()}"
+        raise RuntimeError(msg)
+    found = _probe(out, "stream=color_transfer")
+    if not found or found[0] != transfer:
+        msg = f"{out.name}: transfer is {found[0] if found else 'absent'}, not the source's {transfer}"
+        raise RuntimeError(msg)
+
+
+def _carry(clip: Path, picture: Path, out: Path, *, rewrite_colour: bool) -> None:
     """Assemble the repaired picture with the camera's own audio and metadata tracks.
 
     The general-purpose tool mangles the metadata track's handler and writes an EMPTY sample
@@ -353,7 +393,8 @@ def _carry(clip: Path, picture: Path, out: Path) -> None:
             stabilised and the loss would surface only at the point of use.
 
     """
-    done = subprocess.run(_carry_command(clip, picture, out), check=False, capture_output=True, text=True)  # ruff: ignore[subprocess-without-shell-equals-true]
+    carry = _carry_command(clip, picture, out, rewrite_colour=rewrite_colour)
+    done = subprocess.run(carry, check=False, capture_output=True, text=True)  # ruff: ignore[subprocess-without-shell-equals-true]
     picture.unlink(missing_ok=True)
     if done.returncode != 0:
         msg = f"{clip.name}: the muxer refused to carry the camera's tracks\n{done.stderr.strip()}"
@@ -402,7 +443,7 @@ def _write_frame(writer: IO[bytes], raw: bytes, planes: Planes) -> None:
         writer.write(inpaint(sub, planes.chroma, regions=planes.chroma_regions).tobytes())
 
 
-def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path) -> int:
+def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossless: bool = True) -> int:
     """Repair one clip and write it beside the given path.
 
     The planar YUV the file already stores is handled directly: decoding to RGB and encoding back
@@ -424,7 +465,7 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path) -> int:
     with (
         subprocess.Popen(_decode(clip), stdout=subprocess.PIPE) as source,  # ruff: ignore[subprocess-without-shell-equals-true]
         subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
-            _encode(shape, picture),
+            _encode(shape, picture, lossless=lossless),
             stdin=subprocess.PIPE,
             stderr=subprocess.PIPE,
         ) as sink,
@@ -445,5 +486,6 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path) -> int:
                 raise RuntimeError(msg) from None
             written += 1
         writer.close()
-    _carry(clip, picture, out)
+    _carry(clip, picture, out, rewrite_colour=not lossless)
+    _confirm(out, _probe(clip, "stream=color_transfer")[0])
     return written

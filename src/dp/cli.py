@@ -236,7 +236,7 @@ def video_fix(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     total = 0
     for clip in clips:
-        total += video.repair_clip(clip, mask, shape, out / f"{clip.stem}.mp4")
+        total += video.repair_clip(clip, mask, shape, out / f"{clip.stem}.mp4", lossless=not args.compact)
     sys.stdout.write(f"ok {len(clips)} clips, {total} frames repaired for {shape.name} -> {out}\n")
     return 0
 
@@ -278,6 +278,11 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
     p_video = sub.add_parser("video", help="repair a folder of clips: video in, repaired clips out")
     p_video.add_argument("clips", type=Path)
     p_video.add_argument("-o", "--out", type=Path)
+    p_video.add_argument(
+        "--compact",
+        action="store_true",
+        help="trade bit-exactness for size: 53 dB on untouched picture, about a quarter of the bytes",
+    )
     p_video.set_defaults(handler=video_fix)
 
     p_vbuild = sub.add_parser("video-build", help="learn which defects survive into video, from the video")
