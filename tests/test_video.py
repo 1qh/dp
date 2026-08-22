@@ -1,0 +1,99 @@
+# Copyright (c) dp contributors. Licensed under the MIT License.
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from dp.video import Shape, _carry_command, _encode, _travel, build_mask, chroma_of, cover, response
+
+
+def test_a_sample_that_leans_the_same_way_in_every_frame_is_kept() -> None:
+    """The fixed-pattern signal is the whole detector."""
+    lean = np.zeros((8, 8), dtype=np.int32)
+    lean[4, 4] = 100
+    assert build_mask(lean, 100)[4, 4]
+
+
+def test_a_sample_that_leans_at_chance_is_refused() -> None:
+    """Scene content moves, so it cannot agree with itself across frames."""
+    lean = np.zeros((8, 8), dtype=np.int32)
+    lean[4, 4] = 50
+    assert not build_mask(lean, 100)[4, 4]
+
+
+def test_the_skirt_of_a_defect_is_taken_only_where_it_touches_the_core() -> None:
+    """Removing a defect's loud centre makes its weak skirt the most visible thing left."""
+    lean = np.zeros((32, 32), dtype=np.int32)
+    lean[16, 16] = 100
+    lean[16, 17:24] = 70
+    lean[2, 2] = 70
+    mask = build_mask(lean, 100)
+    assert mask[16, 23], "a weak run continuous with a proven sample is damage, however far it reaches"
+    assert not mask[2, 2], "a weak sample touching nothing proven is not"
+
+
+def test_a_chroma_sample_is_damaged_when_any_luma_sample_it_covers_is() -> None:
+    """Chroma is stored at half resolution, so one sample covers a two-by-two block."""
+    mask = np.zeros((8, 8), dtype=bool)
+    mask[3, 2] = True
+    chroma = chroma_of(mask)
+    assert chroma.shape == (4, 4)
+    assert chroma[1, 1]
+    assert chroma.sum() == 1
+
+
+def test_every_damaged_sample_ends_inside_a_disc() -> None:
+    """A covering that misses a sample leaves the defect it belongs to on screen."""
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[10, 10] = True
+    mask[40, 40] = True
+    mask[41, 43] = True
+    points = cover(mask, radius=5)
+    rows, columns = np.nonzero(mask)
+    for row, column in zip(rows.tolist(), columns.tolist(), strict=True):
+        assert any(abs(column - x) <= 5 and abs(row - y) <= 5 for x, y, _n in points)
+
+
+def test_the_covering_prefers_one_disc_to_two_where_one_reaches() -> None:
+    """The point budget of an editor's tool is small, so a wasteful cover costs a whole node."""
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[30, 30] = True
+    mask[30, 35] = True
+    mask[30, 40] = True
+    assert len(cover(mask, radius=5)) == 1, "one disc centred between them reaches all three"
+
+
+def test_the_response_reads_colour_departure_rather_than_brightness() -> None:
+    """A damaged photosite reaches the frame as a chroma blob, not a bright sample."""
+    frame = np.full((32, 32, 3), 100, dtype=np.uint8)
+    bright = frame.copy()
+    bright[16, 16] = (160, 160, 160)
+    red = frame.copy()
+    red[16, 16] = (160, 100, 100)
+    assert response(red)[16, 16] > 10
+    assert abs(float(response(bright)[16, 16])) < 1
+
+
+def test_travel_measures_how_far_the_scene_moved() -> None:
+    """A clip whose camera never moves cannot separate damage from content, so the distance is a gate."""
+    rng = np.random.default_rng(3)
+    scene = rng.integers(0, 255, (256, 256, 3), dtype=np.uint8)
+    still = _travel(scene, scene)
+    moved = _travel(scene, np.roll(scene, 40, axis=1))
+    assert still < 1.0
+    assert moved >= 32
+
+
+def test_the_encoder_is_named_as_a_codec_rather_than_an_output(tmp_path: Path) -> None:
+    """A codec handed over without its flag is read as the output FILENAME and the pipe dies."""
+    command = _encode(Shape(camera="X", width=64, height=36, rate="24"), tmp_path / "x.mov")
+    assert "-c:v" in command
+    assert command[command.index("-c:v") + 1] == "hevc_videotoolbox"
+
+
+def test_the_muxer_is_asked_for_the_cameras_metadata_track() -> None:
+    """The gyro track is what a stabiliser reads, and nothing downstream reports it missing."""
+    command = _carry_command(Path("/in.MP4"), Path("/pic.mov"), Path("/out.mp4"))
+    assert any(part.endswith("/in.MP4#3") for part in command), "the metadata track must be carried"
+    assert any("colortfc=STDB67" in part for part in command), "the transfer the encoder drops must be forced"

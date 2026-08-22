@@ -8,10 +8,12 @@ from pathlib import Path
 import numpy as np
 import rawpy
 
-from . import artifacts, mapping, maps, render, repair
+from . import artifacts, mapping, maps, render, repair, video
 from .shoot import convert, repair_folder
 
 CROP = (12, 12)
+CLIPS = ("*.MP4", "*.mp4", "*.MOV", "*.mov")
+POINT_RADIUS = 16
 SIGN_FRACTION = 0.40
 MIN_EXCESS = 3.0
 
@@ -170,6 +172,126 @@ def render_fix(args: argparse.Namespace) -> int:
     return 0
 
 
+def _clips(directory: Path) -> list[Path]:
+    """Every clip under a folder, ignoring anything this tool wrote there.
+
+    Returns:
+        The clips, sorted.
+
+    """
+    found = {path for pattern in CLIPS for path in directory.glob(pattern)}
+    return sorted(path for path in found if not path.stem.endswith("-fixed"))
+
+
+def video_build(args: argparse.Namespace) -> int:
+    """Accumulate the fixed-pattern evidence a set of clips carries, and store its mask.
+
+    Returns:
+        The process status.
+
+    """
+    clips = sorted(args.clips)
+    shape = video.identify(clips[0])
+    for clip in clips[1:]:
+        other = video.identify(clip)
+        if other != shape:
+            sys.stderr.write(f"{clip.name} is {other.name}, not {shape.name}; a mask describes one mode\n")
+            return 1
+    evidence = video.accumulate(clips, shape, stride=args.stride)
+    if evidence.motion < video.MOTION_FLOOR:
+        sys.stderr.write(
+            f"the scene travelled {evidence.motion:.0f} px across these clips, under the {video.MOTION_FLOOR:.0f} px "
+            f"floor: a camera that does not move makes every edge agree with itself as hard as a defect does\n",
+        )
+        return 1
+    mask = video.build_mask(evidence.lean, evidence.frames)
+    target = maps.video_path_for(shape.name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(target, mask=mask, lean=evidence.lean, strength=evidence.strength, frames=evidence.frames)
+    sys.stdout.write(
+        f"ok {evidence.frames} frames of {len(clips)} clips, scene travelled {evidence.motion:.0f} px, "
+        f"{int(mask.sum())} samples -> {shape.name}\n",
+    )
+    return 0
+
+
+def video_fix(args: argparse.Namespace) -> int:
+    """Repair every clip in a folder, writing beside it and never into it.
+
+    Returns:
+        The process status.
+
+    """
+    clips = _clips(args.clips)
+    if not clips:
+        sys.stderr.write(f"no clips under {args.clips}\n")
+        return 1
+    try:
+        shape = video.identify(clips[0])
+        mask = maps.video_mask(shape.name)
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    out = args.out or args.clips.parent / f"{args.clips.name}-fixed"
+    out.mkdir(parents=True, exist_ok=True)
+    total = 0
+    for clip in clips:
+        total += video.repair_clip(clip, mask, shape, out / f"{clip.stem}.mp4")
+    sys.stdout.write(f"ok {len(clips)} clips, {total} frames repaired for {shape.name} -> {out}\n")
+    return 0
+
+
+def video_points(args: argparse.Namespace) -> int:
+    """Write the covering point set an editor's own dead-pixel tool needs.
+
+    Returns:
+        The process status.
+
+    """
+    try:
+        mask = maps.video_mask(args.mode)
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    height, width = mask.shape
+    points = video.cover(mask, args.radius)
+    lines = [
+        f"# {args.mode}: sensor damage that survives into the recorded frame",
+        f"# {width}x{height}, {int(mask.sum())} samples covered by {len(points)} discs of radius {args.radius}",
+        "# index  x  y  x_normalised  y_normalised  samples",
+    ]
+    lines += [
+        f"{index:3d}  {x:5d}  {y:5d}  {x / width:.6f}  {y / height:.6f}  {count:5d}"
+        for index, (x, y, count) in enumerate(points, start=1)
+    ]
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text("\n".join(lines) + "\n")
+    sys.stdout.write(f"ok {len(points)} points cover {int(mask.sum())} samples -> {args.out}\n")
+    return 0
+
+
+def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register the verbs that read and repair recorded clips.
+
+    They live apart from the rest so one function does not carry every parser this tool offers.
+    """
+    p_video = sub.add_parser("video", help="repair a folder of clips: video in, repaired clips out")
+    p_video.add_argument("clips", type=Path)
+    p_video.add_argument("-o", "--out", type=Path)
+    p_video.set_defaults(handler=video_fix)
+
+    p_vbuild = sub.add_parser("video-build", help="learn which defects survive into video, from the video")
+    p_vbuild.add_argument("clips", type=Path, nargs="+")
+    p_vbuild.add_argument("--stride", type=int, default=4)
+    p_vbuild.set_defaults(handler=video_build)
+
+    p_vpoints = sub.add_parser("video-points", help="write the point list an editor's dead-pixel tool needs")
+    p_vpoints.add_argument("mode")
+    p_vpoints.add_argument("-o", "--out", type=Path, required=True)
+    p_vpoints.add_argument("-r", "--radius", type=int, default=POINT_RADIUS)
+    p_vpoints.set_defaults(handler=video_points)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dp", description="find and repair damaged photosites")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -178,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
     p_shoot.add_argument("raws", type=Path)
     p_shoot.add_argument("-o", "--out", type=Path, default=None)
     p_shoot.set_defaults(handler=shoot)
+
+    _video_verbs(sub)
 
     p_map_add = sub.add_parser("map-add", help="install a defect map for the camera that took a frame")
     p_map_add.add_argument("map", type=Path)

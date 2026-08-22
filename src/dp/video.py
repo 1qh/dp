@@ -1,0 +1,449 @@
+# Copyright (c) dp contributors. Licensed under the MIT License.
+"""Find and remove, in recorded video, the same sensor damage the still path repairs in a mosaic.
+
+The camera oversamples its sensor into the frame, so a damaged site arrives divided by roughly six
+and halved again in chroma, and most of them fall under the codec's own floor. The video is
+therefore its own evidence: a defect holds its frame coordinate while the scene translates past it,
+and nothing in a scene can do that.
+
+`adr/video-repair.md` owns every decision here.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the decoder and muxer are separate tools
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+from scipy import ndimage
+
+from .repair import _regions, inpaint
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+    from typing import IO
+
+BACKGROUND = 15
+CORE = 0.9
+SKIRT = 0.6
+GROW = 2
+CHANNELS = 3
+MOTION_FLOOR = 8.0
+MOTION_SAMPLES = 25
+
+
+@dataclass(frozen=True, slots=True)
+class Shape:
+    """What one readout mode of one camera produces."""
+
+    camera: str
+    width: int
+    height: int
+    rate: str
+
+    @property
+    def name(self) -> str:
+        """The key a stored mask is filed under.
+
+        Returns:
+            Camera and readout mode together, since a mask describes both.
+
+        """
+        return f"{self.camera} {self.width}x{self.height}p{self.rate}"
+
+
+@dataclass(frozen=True, slots=True)
+class Evidence:
+    """What a set of clips says about every sample of the frame."""
+
+    frames: int
+    lean: np.ndarray
+    strength: np.ndarray
+    motion: float
+
+
+def _probe(clip: Path, keys: str) -> list[str]:
+    """Ask the container about itself.
+
+    Returns:
+        One line per requested field.
+
+    Raises:
+        RuntimeError: when the prober is absent, since a silent skip would read as a clip with no
+            properties at all.
+
+    """
+    binary = shutil.which("ffprobe")
+    if binary is None:
+        msg = "ffprobe is not installed, so no clip can be identified"
+        raise RuntimeError(msg)
+    command = [binary, "-v", "error", "-select_streams", "v:0", "-show_entries", keys, "-of", "csv=p=0", str(clip)]
+    done = subprocess.run(command, check=True, capture_output=True, text=True)  # ruff: ignore[subprocess-without-shell-equals-true]
+    return [line for line in done.stdout.strip().splitlines() if line]
+
+
+def identify(clip: Path) -> Shape:
+    """Read the camera and readout mode from the clip itself.
+
+    A mask belongs to a SENSOR and a readout mode together, because a different resolution or frame
+    rate samples the sensor differently and the same damage lands somewhere else.
+
+    Returns:
+        The shape this clip was recorded in.
+
+    Raises:
+        RuntimeError: when the clip names no camera, since serving it another body's mask would
+            repair addresses that describe a different sensor.
+
+    """
+    fields = _probe(clip, "stream=width,height,r_frame_rate")[0].split(",")
+    width, height, rate = int(fields[0]), int(fields[1]), fields[2]
+    exif = shutil.which("exiftool")
+    if exif is None:
+        msg = "exiftool is not installed, so no clip can name its camera"
+        raise RuntimeError(msg)
+    done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [exif, "-s3", "-DeviceManufacturer", "-DeviceModelName", str(clip)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    parts = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    if len(parts) < CHANNELS - 1:
+        msg = f"{clip.name}: names no camera, so no mask can be resolved for it"
+        raise RuntimeError(msg)
+    numerator, denominator = (int(v) for v in rate.split("/"))
+    frames_per_second = round(numerator / denominator)
+    return Shape(camera=f"{parts[0].upper()} {parts[1]}", width=width, height=height, rate=str(frames_per_second))
+
+
+def frames(clip: Path, shape: Shape, stride: int = 1) -> Iterator[np.ndarray]:
+    """Decode a clip one frame at a time rather than holding it.
+
+    Yields:
+        Each RGB frame the stride selects.
+
+    Raises:
+        RuntimeError: when the decoder is absent.
+
+    """
+    binary = shutil.which("ffmpeg")
+    if binary is None:
+        msg = "ffmpeg is not installed, so no clip can be read"
+        raise RuntimeError(msg)
+    command = [binary, "-v", "error", "-i", str(clip), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    size = shape.width * shape.height * CHANNELS
+    with subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=size) as pipe:  # ruff: ignore[subprocess-without-shell-equals-true]
+        stream = pipe.stdout
+        if stream is None:  # pragma: no cover - a piped decoder always has an output
+            return
+        index = 0
+        while True:
+            raw = stream.read(size)
+            if len(raw) < size:
+                return
+            if index % stride == 0:
+                yield np.frombuffer(raw, dtype=np.uint8).reshape(shape.height, shape.width, CHANNELS)
+            index += 1
+
+
+def response(frame: np.ndarray) -> np.ndarray:
+    """Departure of a sample's colour from its own neighbourhood.
+
+    A damaged photosite reaches the frame as a chroma blob rather than a brightness one, because the
+    demosaic spreads one colour plane's error across its neighbours and the codec then carries
+    colour at half resolution.
+
+    Returns:
+        One value per sample.
+
+    """
+    planes = frame.astype(np.float32)
+    high = planes - ndimage.uniform_filter(planes, size=(BACKGROUND, BACKGROUND, 1))
+    return high[..., 0] - (high[..., 1] + high[..., 2]) * 0.5
+
+
+def _travel(first: np.ndarray, last: np.ndarray) -> float:
+    """How far the scene moved between two frames.
+
+    Returns:
+        The offset in pixels, by phase correlation on luma.
+
+    """
+    luma = lambda frame: frame[..., 0] * 0.2126 + frame[..., 1] * 0.7152 + frame[..., 2] * 0.0722  # ruff: ignore[lambda-assignment]
+    a, b = luma(first)[::4, ::4], luma(last)[::4, ::4]
+    spectrum = np.fft.rfft2(a - a.mean()) * np.conj(np.fft.rfft2(b - b.mean()))
+    surface = np.fft.irfft2(spectrum / (np.abs(spectrum) + 1e-9), s=a.shape)
+    peak = np.unravel_index(int(np.argmax(surface)), surface.shape)
+    offsets = [(int(v) - size if v > size // 2 else int(v)) * 4 for v, size in zip(peak, a.shape, strict=True)]
+    return float(np.hypot(offsets[0], offsets[1]))
+
+
+def accumulate(clips: list[Path], shape: Shape, stride: int = 4) -> Evidence:
+    """Accumulate which way every sample leans across every clip.
+
+    The travel is the FURTHEST the scene reached from the clip's first frame, never the distance
+    between its first and last: a camera that pans away and comes back ends where it started, and a
+    gate reading only the ends would refuse a clip whose content moved throughout.
+
+    Returns:
+        The evidence the clips carry together, with how far the scene travelled.
+
+    """
+    lean = np.zeros((shape.height, shape.width), dtype=np.int32)
+    strength = np.zeros((shape.height, shape.width), dtype=np.float32)
+    seen = 0
+    travelled = 0.0
+    for clip in clips:
+        first: np.ndarray | None = None
+        marks: list[np.ndarray] = []
+        for taken, frame in enumerate(frames(clip, shape, stride)):
+            value = response(frame)
+            lean += np.sign(value).astype(np.int32)
+            strength += value
+            seen += 1
+            if first is None:
+                first = frame.copy()
+            elif taken % MOTION_SAMPLES == 0:
+                marks.append(frame.copy())
+        if first is not None:
+            travelled = max([travelled, *(_travel(first, seen_frame) for seen_frame in marks)])
+    return Evidence(frames=seen, lean=lean, strength=strength / max(seen, 1), motion=travelled)
+
+
+def build_mask(lean: np.ndarray, seen: int) -> np.ndarray:
+    """Choose the samples a repair should replace.
+
+    A confident CORE grown into whatever touches it and leans the same way at a weaker bar: one
+    threshold cannot serve both jobs, and removing a defect's loud centre makes its weak skirt the
+    most visible thing left.
+
+    Returns:
+        One boolean per luma sample.
+
+    """
+    agree = lean / max(seen, 1)
+    grown = ndimage.binary_propagation(agree >= CORE, mask=agree >= SKIRT)
+    return ndimage.binary_dilation(grown, iterations=GROW)
+
+
+def chroma_of(mask: np.ndarray) -> np.ndarray:
+    """Map a luma mask onto the half-resolution chroma grid.
+
+    A chroma sample covers a two-by-two block of luma, so it is damaged when any of them is.
+
+    Returns:
+        One boolean per chroma sample.
+
+    """
+    height, width = mask.shape
+    return mask.reshape(height // 2, 2, width // 2, 2).any(axis=(1, 3))
+
+
+def cover(mask: np.ndarray, radius: int) -> list[tuple[int, int, int]]:
+    """Choose disc centres until every damaged sample sits inside one.
+
+    An editor's own dead-pixel tool takes a fixed number of points and each is a disc, so the useful
+    output is the fewest discs containing every damaged sample.
+
+    Every remaining sample is considered as a centre rather than a subsample of them: skipping
+    candidates for speed costs whole discs, because the sample that covers the most is routinely one
+    of the ones skipped, and a disc is a scarce resource when the tool holds ten.
+
+    Returns:
+        One entry per disc: x, y, and how many samples it covers.
+
+    """
+    remaining = mask.copy()
+    picked: list[tuple[int, int, int]] = []
+    while remaining.any():
+        rows, columns = np.nonzero(remaining)
+        best = (0, 0, -1)
+        for row, column in zip(rows, columns, strict=True):
+            top, bottom = max(int(row) - radius, 0), int(row) + radius + 1
+            left, right = max(int(column) - radius, 0), int(column) + radius + 1
+            count = int(remaining[top:bottom, left:right].sum())
+            if count > best[2]:
+                best = (int(column), int(row), count)
+        x, y, _count = best
+        picked.append(best)
+        remaining[max(y - radius, 0) : y + radius + 1, max(x - radius, 0) : x + radius + 1] = False
+    return picked
+
+
+ENCODER = ("-c:v", "hevc_videotoolbox", "-b:v", "200M", "-profile:v", "main10", "-pix_fmt", "p010le")
+COLOUR = ("colorprim=BT2020", "colortfc=STDB67", "colormx=BT2020")
+METADATA_TRACK = 3
+
+
+def _need(name: str) -> str:
+    """Resolve a required binary.
+
+    Returns:
+        Its path.
+
+    Raises:
+        RuntimeError: when it is absent, since a silent skip would read as a clip with no defects.
+
+    """
+    found = shutil.which(name)
+    if found is None:
+        msg = f"{name} is not installed, so a clip cannot be repaired"
+        raise RuntimeError(msg)
+    return found
+
+
+def _decode(clip: Path) -> list[str]:
+    """Build the command that hands a clip's planes over untouched.
+
+    Returns:
+        The decoder invocation.
+
+    """
+    return [_need("ffmpeg"), "-v", "error", "-i", str(clip), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
+
+
+def _encode(shape: Shape, picture: Path) -> list[str]:
+    """Build the command that takes repaired planes back.
+
+    The range is declared on BOTH sides of the pipe: a raw stream carries none, and the encoder then
+    reads limited-range samples as full and shifts every one of them.
+
+    Returns:
+        The encoder invocation.
+
+    """
+    return [
+        _need("ffmpeg"), "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{shape.width}x{shape.height}",
+        "-r", f"{shape.rate}000/1001", "-color_range", "tv", "-colorspace", "bt2020nc", "-i", "-",
+        *ENCODER, "-color_range", "tv", "-tag:v", "hvc1", str(picture), "-y",
+    ]  # fmt: skip
+
+
+def _carry_command(clip: Path, picture: Path, out: Path) -> list[str]:
+    """Build the invocation that assembles the repaired picture with the camera's own tracks.
+
+    Returns:
+        The muxer invocation.
+
+    """
+    return [
+        _need("MP4Box"),
+        "-add", f"{picture}#video:{':'.join(COLOUR)}",
+        "-add", f"{clip}#audio",
+        "-add", f"{clip}#{METADATA_TRACK}",
+        "-new", str(out),
+    ]  # fmt: skip
+
+
+def _carry(clip: Path, picture: Path, out: Path) -> None:
+    """Assemble the repaired picture with the camera's own audio and metadata tracks.
+
+    The general-purpose tool mangles the metadata track's handler and writes an EMPTY sample
+    description while copying its payload byte-identical, so the gyro data arrives present and
+    unreadable. The muxer that knows the track keeps it whole. The transfer and primaries are forced
+    here too, because the hardware encoder writes the matrix and leaves the other two unset.
+
+    Raises:
+        RuntimeError: when the muxer refuses, since a clip missing its metadata track cannot be
+            stabilised and the loss would surface only at the point of use.
+
+    """
+    done = subprocess.run(_carry_command(clip, picture, out), check=False, capture_output=True, text=True)  # ruff: ignore[subprocess-without-shell-equals-true]
+    picture.unlink(missing_ok=True)
+    if done.returncode != 0:
+        msg = f"{clip.name}: the muxer refused to carry the camera's tracks\n{done.stderr.strip()}"
+        raise RuntimeError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class Planes:
+    """Everything a frame's repair needs that does not change between frames."""
+
+    mask: np.ndarray
+    chroma: np.ndarray
+    luma_regions: tuple[tuple[np.ndarray, tuple[slice, slice]], ...]
+    chroma_regions: tuple[tuple[np.ndarray, tuple[slice, slice]], ...]
+
+    @property
+    def luma_size(self) -> int:
+        """How many samples one luma plane holds.
+
+        Returns:
+            The count.
+
+        """
+        return int(self.mask.shape[0] * self.mask.shape[1])
+
+    @property
+    def half(self) -> tuple[int, int]:
+        """The shape of one chroma plane.
+
+        Returns:
+            Its height and width.
+
+        """
+        return (int(self.mask.shape[0]) // 2, int(self.mask.shape[1]) // 2)
+
+
+def _write_frame(writer: IO[bytes], raw: bytes, planes: Planes) -> None:
+    """Repair one frame's three planes and hand them to the encoder."""
+    samples = np.frombuffer(raw, dtype=np.uint8)
+    size = planes.luma_size
+    luma = samples[:size].reshape(planes.mask.shape)
+    writer.write(inpaint(luma, planes.mask, regions=planes.luma_regions).tobytes())
+    for index in (0, 1):
+        start = size + index * size // 4
+        sub = samples[start : start + size // 4].reshape(planes.half)
+        writer.write(inpaint(sub, planes.chroma, regions=planes.chroma_regions).tobytes())
+
+
+def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path) -> int:
+    """Repair one clip and write it beside the given path.
+
+    The planar YUV the file already stores is handled directly: decoding to RGB and encoding back
+    would rewrite EVERY sample through two colour conversions, while the planes pass through
+    untouched except where the mask says otherwise.
+
+    Returns:
+        How many frames were written.
+
+    Raises:
+        RuntimeError: when either pipe fails to open.
+
+    """
+    chroma = chroma_of(mask)
+    planes = Planes(mask=mask, chroma=chroma, luma_regions=_regions(mask), chroma_regions=_regions(chroma))
+    picture = out.with_suffix(".picture.mov")
+    frame_bytes = planes.luma_size * 3 // 2
+    written = 0
+    with (
+        subprocess.Popen(_decode(clip), stdout=subprocess.PIPE) as source,  # ruff: ignore[subprocess-without-shell-equals-true]
+        subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
+            _encode(shape, picture),
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as sink,
+    ):
+        reader, writer = source.stdout, sink.stdin
+        if reader is None or writer is None:  # pragma: no cover - both pipes are requested above
+            msg = f"{clip.name}: the decoder or the encoder opened no pipe"
+            raise RuntimeError(msg)
+        while True:
+            raw = reader.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            try:
+                _write_frame(writer, raw, planes)
+            except BrokenPipeError:
+                complaint = sink.stderr.read().decode(errors="replace").strip() if sink.stderr else ""
+                msg = f"{clip.name}: the encoder stopped after {written} frames\n{complaint}"
+                raise RuntimeError(msg) from None
+            written += 1
+        writer.close()
+    _carry(clip, picture, out)
+    return written

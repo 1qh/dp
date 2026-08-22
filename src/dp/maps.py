@@ -59,6 +59,33 @@ def path_for(name: str) -> Path:
     return store() / f"{name}{SUFFIX}"
 
 
+def video_path_for(name: str) -> Path:
+    """Where the mask for one camera and readout mode is filed.
+
+    Returns:
+        The path, whether or not anything is stored there yet.
+
+    """
+    return store() / f"{name}.video.npz"
+
+
+def video_mask(name: str) -> np.ndarray:
+    """Load the mask belonging to one camera and readout mode.
+
+    Returns:
+        One boolean per luma sample.
+
+    Raises:
+        RuntimeError: when nothing is stored for that mode, naming the command that builds one.
+
+    """
+    target = video_path_for(name)
+    if not target.is_file():
+        msg = f"no video mask for {name}\n  build one with:  dp video-build <clips...>"
+        raise RuntimeError(msg)
+    return np.load(target)["mask"]
+
+
 def locate(raw: Path) -> tuple[Path, str]:
     """Find the map for this frame's camera WITHOUT reading it.
 
