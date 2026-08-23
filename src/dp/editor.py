@@ -29,7 +29,7 @@ from PIL import Image
 from . import maps
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 SCRIPTING = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules"
 REACH = 20
@@ -224,22 +224,6 @@ def _video_items(timeline: Any) -> list[Any]:  # ruff: ignore[any-type]
     return items
 
 
-def clip_paths(timeline: Any) -> list[Path]:  # ruff: ignore[any-type]
-    """Read the file behind every clip on every video track.
-
-    Returns:
-        One path per clip, skipping any the editor cannot name a file for.
-
-    """
-    found: list[Path] = []
-    for item in _video_items(timeline):
-        pool = item.GetMediaPoolItem()
-        named = pool.GetClipProperty("File Path") if pool else None
-        if named:
-            found.append(Path(str(named)))
-    return found
-
-
 def carries_fill(item: Any, mask_png: Path) -> bool:  # ruff: ignore[any-type]
     """Say whether one clip already carries the fill this tool builds.
 
@@ -260,7 +244,7 @@ def carries_fill(item: Any, mask_png: Path) -> bool:  # ruff: ignore[any-type]
     return False
 
 
-def coverage(timeline: Any, mask_png: Path) -> tuple[int, list[str]]:  # ruff: ignore[any-type]
+def coverage(timeline: Any, mask_for: Callable[[Any], Path | None]) -> tuple[int, list[str]]:  # ruff: ignore[any-type]
     """Count the clips carrying the fill, and name the ones that do not.
 
     A clip added after the repair was built carries none, and nothing about the timeline says so —
@@ -273,6 +257,9 @@ def coverage(timeline: Any, mask_png: Path) -> tuple[int, list[str]]:  # ruff: i
     missing: list[str] = []
     carried = 0
     for item in _video_items(timeline):
+        mask_png = mask_for(item)
+        if mask_png is None:
+            continue
         if carries_fill(item, mask_png):
             carried += 1
         else:
@@ -280,7 +267,7 @@ def coverage(timeline: Any, mask_png: Path) -> tuple[int, list[str]]:  # ruff: i
     return carried, missing
 
 
-def apply_to_timeline(timeline: Any, mask_png: Path) -> int:  # ruff: ignore[any-type]
+def apply_to_timeline(timeline: Any, mask_for: Callable[[Any], Path | None]) -> int:  # ruff: ignore[any-type]
     """Build the fill into every clip on the timeline's first video track.
 
     A clip already carrying a composition has it rebuilt rather than added to, so running this twice
@@ -293,11 +280,15 @@ def apply_to_timeline(timeline: Any, mask_png: Path) -> int:  # ruff: ignore[any
         RuntimeError: when a clip's composition cannot be reached at all.
 
     """
-    items = _video_items(timeline)
-    for item in items:
+    built = 0
+    for item in _video_items(timeline):
+        mask_png = mask_for(item)
+        if mask_png is None:
+            continue
         comp = item.GetFusionCompByIndex(1) or item.AddFusionComp()
         if comp is None:
             msg = f"{item.GetName()}: the editor gave no composition to build into"
             raise RuntimeError(msg)
         build(comp, mask_png)
-    return len(items)
+        built += 1
+    return built

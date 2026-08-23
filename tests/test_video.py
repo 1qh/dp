@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from dp import editor, video
+from dp import cli, editor, video
 from dp.video import (
     Evidence,
     Shape,
@@ -524,3 +524,75 @@ def test_the_menu_entry_calls_the_installed_binary(tmp_path: Path, monkeypatch: 
     assert '"/opt/somewhere/dp"' in body, "the fallback path names the binary that was installed"
     assert '[DP, "editor"]' in body, "the entry runs the editor verb rather than reimplementing it"
     compile(body, str(written), "exec")
+
+
+class _FakePool:
+    """A media pool item that names a file."""
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+
+    def GetClipProperty(self, _name: str) -> str:  # ruff: ignore[invalid-function-name]
+        """Report the file behind the clip.
+
+        Returns:
+            The path.
+
+        """
+        return self._path
+
+
+class _FakeClip:
+    """A timeline clip that names a file and carries compositions."""
+
+    def __init__(self, name: str, path: str) -> None:
+        self._name = name
+        self._pool = _FakePool(path)
+
+    def GetName(self) -> str:  # ruff: ignore[invalid-function-name]
+        """Report the clip's name.
+
+        Returns:
+            The name.
+
+        """
+        return self._name
+
+    def GetMediaPoolItem(self) -> _FakePool:  # ruff: ignore[invalid-function-name]
+        """Report the media pool item.
+
+        Returns:
+            The pool item.
+
+        """
+        return self._pool
+
+
+def test_a_clip_with_no_map_is_named_and_the_rest_are_still_repaired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One foreign clip must not block every mapped clip on the timeline.
+
+    A real edit mixes bodies, and refusing the whole timeline leaves every mapped clip damaged.
+    """
+    mapped = tmp_path / "a7c.mp4"
+    mapped.write_bytes(b"x")
+    foreign = tmp_path / "other.mp4"
+    foreign.write_bytes(b"x")
+    mask = tmp_path / "CAM.video.png"
+    mask.write_bytes(b"x")
+
+    def _identify(path: Path) -> Shape:
+        if path.name == "a7c.mp4":
+            return Shape(camera="CAM", width=3840, height=2160, rate="24")
+        msg = "names no camera"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(cli.video, "identify", _identify)
+    monkeypatch.setattr(cli.editor, "mask_image", lambda _mode: mask)
+    masks = cli._Masks(None)
+    assert masks.for_item(_FakeClip("a7c.mp4", str(mapped))) == mask
+    assert masks.for_item(_FakeClip("other.mp4", str(foreign))) is None
+    assert masks.served == {"CAM 3840x2160p24": 1}
+    assert "other.mp4" in next(iter(masks.skipped.values()))

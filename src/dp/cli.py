@@ -412,49 +412,70 @@ def video_points(args: argparse.Namespace) -> int:
     return 0
 
 
-def _timeline_mode(timeline: object) -> str:
-    """Read the one readout mode the timeline's own clips are in.
+class _Masks:
+    """Resolve each clip's own mask, so one foreign clip cannot block the rest.
 
-    Returns:
-        The mode every clip on the timeline shares.
-
-    Raises:
-        RuntimeError: when no clip can be read, or the timeline mixes modes, since one mask
-            describes one readout and serving it to another is the repair this tool refuses.
-
+    A timeline routinely mixes bodies — a second camera, a drone, a graphic, an exported render —
+    and a mask belongs to one camera and one readout mode. Refusing the whole timeline because one
+    clip is unmapped leaves every mapped clip damaged, which is the opposite of what was asked for;
+    repairing what can be served and NAMING what cannot is the honest shape.
     """
-    clips = [path for path in editor.clip_paths(timeline) if path.is_file()]
-    if not clips:
-        msg = "the timeline names no readable clip, so state the mode with --mode"
-        raise RuntimeError(msg)
-    modes = {video.identify(clip).name for clip in clips}
-    if len(modes) != 1:
-        named = ", ".join(sorted(modes))
-        msg = f"the timeline mixes readout modes ({named}), so repair one mode at a time"
-        raise RuntimeError(msg)
-    return modes.pop()
+
+    def __init__(self, stated: str | None) -> None:
+        self._stated = stated
+        self._cache: dict[str, Path | None] = {}
+        self.skipped: dict[str, list[str]] = {}
+        self.served: dict[str, int] = {}
+
+    def _mask(self, mode: str) -> Path | None:
+        if mode not in self._cache:
+            try:
+                self._cache[mode] = editor.mask_image(mode)
+            except RuntimeError:
+                self._cache[mode] = None
+        return self._cache[mode]
+
+    def _note(self, reason: str, name: str) -> None:
+        self.skipped.setdefault(reason, []).append(name)
+
+    def for_item(self, item: Any) -> Path | None:  # ruff: ignore[any-type]
+        """Find the mask belonging to one clip.
+
+        Returns:
+            The mask for that clip's own camera and readout mode, or None when none is stored.
+
+        """
+        name = str(item.GetName())
+        pool = item.GetMediaPoolItem()
+        path = pool.GetClipProperty("File Path") if pool else None
+        if not path or not Path(str(path)).is_file():
+            self._note("the editor names no readable file for them", name)
+            return None
+        try:
+            mode = self._stated or video.identify(Path(str(path))).name
+        except RuntimeError:
+            self._note("they name no camera, so no mask can be chosen", name)
+            return None
+        mask = self._mask(mode)
+        if mask is None:
+            self._note(f"no mask is stored for {mode}", name)
+            return None
+        self.served[mode] = self.served.get(mode, 0) + 1
+        return mask
 
 
-def _report_coverage(timeline: Any, mask_png: Path, mode: str) -> int:  # ruff: ignore[any-type]
-    """Say whether every clip on the timeline already carries the repair, and change nothing.
+def _report(masks: _Masks, built: int, timeline: Any, *, checking: bool) -> None:  # ruff: ignore[any-type]
+    """Say what was served and what was passed over, naming both.
 
-    A clip added after the repair was built carries none, and nothing about the timeline says so, so
-    the export is where it would be discovered — which is the most expensive place to find it.
-
-    Returns:
-        The process status.
-
+    A clip left alone in silence is one the export ships damaged, so every skip states its reason.
     """
-    carried, missing = editor.coverage(timeline, mask_png)
-    if missing:
-        named = ", ".join(missing)
-        sys.stderr.write(
-            f"{len(missing)} of {carried + len(missing)} clips carry no repair on timeline "
-            f"{timeline.GetName()}: {named}. Run `dp editor` before exporting, or the export ships the damage\n",
-        )
-        return 1
-    sys.stdout.write(f"ok all {carried} clips carry the fill for {mode} on {timeline.GetName()}\n")
-    return 0
+    verb = "carry the fill" if checking else "repaired"
+    modes = ", ".join(f"{count} for {mode}" for mode, count in sorted(masks.served.items()))
+    tail = f" ({modes})\n" if modes else "\n"
+    sys.stdout.write(f"ok {built} clips {verb} on {timeline.GetName()}{tail}")
+    for reason, names in sorted(masks.skipped.items()):
+        listed = ", ".join(sorted(set(names)))
+        sys.stdout.write(f"   {len(names)} clips left alone because {reason}: {listed}\n")
 
 
 def _install_menu() -> int:
@@ -470,6 +491,24 @@ def _install_menu() -> int:
         sys.stderr.write(f"{exc}\n")
         return 1
     sys.stdout.write(f"ok the editor offers this under Workspace > Scripts -> {written.stem}\n")
+    return 0
+
+
+def _verdict(masks: _Masks, built: int, missing: list[str], timeline: Any, *, checking: bool) -> int:  # ruff: ignore[any-type]
+    """Report the run, refusing when a mapped clip carries no repair.
+
+    Returns:
+        The process status.
+
+    """
+    if missing:
+        named = ", ".join(missing)
+        sys.stderr.write(
+            f"{len(missing)} of {built + len(missing)} mapped clips carry no repair on "
+            f"{timeline.GetName()}: {named}. Repair before exporting, or the export ships the damage\n",
+        )
+        return 1
+    _report(masks, built, timeline, checking=checking)
     return 0
 
 
@@ -496,17 +535,17 @@ def editor_fix(args: argparse.Namespace) -> int:
         sys.stderr.write("no timeline is open, so there is nothing to repair\n")
         return 1
 
+    masks = _Masks(args.mode)
+    missing: list[str] = []
     try:
-        mode = args.mode or _timeline_mode(timeline)
-        mask_png = editor.mask_image(mode)
-        built = 0 if args.check else editor.apply_to_timeline(timeline, mask_png)
+        if args.check:
+            built, missing = editor.coverage(timeline, masks.for_item)
+        else:
+            built = editor.apply_to_timeline(timeline, masks.for_item)
     except RuntimeError as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
-    if args.check:
-        return _report_coverage(timeline, mask_png, mode)
-    sys.stdout.write(f"ok {built} clips carry the fill for {mode} on timeline {timeline.GetName()}\n")
-    return 0
+    return _verdict(masks, built, missing, timeline, checking=args.check)
 
 
 def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
