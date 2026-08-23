@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from dp.repair import _relax, inpaint, plan, repair_mosaic, repair_plane
+from dp.repair import _regions, _relax, fill_planes, inpaint, plan, repair_mosaic, repair_plane, solver_for
 
 RNG = np.random.default_rng(1)
 
@@ -155,3 +155,15 @@ def test_site_count_is_every_mapped_site_not_only_the_ones_whose_value_moved() -
     mask[4, 4] = True
     _fixed, sites = repair_mosaic(raw, mask)
     assert sites == 1
+
+
+def test_the_factorised_fill_answers_exactly_as_the_relaxation_does() -> None:
+    """A fixed map makes the fill a fixed linear system, so it is solved once rather than relaxed per frame."""
+    rng = np.random.default_rng(11)
+    frame = rng.integers(0, 255, (64, 64), dtype=np.uint8)
+    damaged = np.zeros((64, 64), dtype=bool)
+    damaged[20:24, 30:36] = True
+    damaged[40, 40] = True
+    relaxed = inpaint(frame, damaged, regions=_regions(damaged))
+    solved = fill_planes(frame, solver_for(damaged))
+    assert np.array_equal(relaxed, solved)

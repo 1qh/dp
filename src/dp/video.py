@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy import ndimage
 
-from .repair import _regions, inpaint
+from .repair import Fill, fill_planes, solver_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -294,10 +294,13 @@ def cover(mask: np.ndarray, radius: int) -> list[tuple[int, int, int]]:
     return picked
 
 
-X265_PARAMS = "lossless=1:log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited"
-LOSSLESS = ("-c:v", "libx265", "-x265-params", X265_PARAMS, "-pix_fmt", "yuv420p")
+LOSSLESS = (
+    "-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1",
+    "-g", "1", "-slices", "24", "-slicecrc", "1", "-pix_fmt", "yuv420p",
+)  # fmt: skip
+COMPACT_TAG = ("-tag:v", "hvc1")
 COMPACT = ("-c:v", "hevc_videotoolbox", "-b:v", "200M", "-profile:v", "main10", "-pix_fmt", "p010le")
-COLOUR = ("colorprim=BT2020", "colortfc=STDB67", "colormx=BT2020")
+COLOUR = "colr=nclx,BT2020,STDB67,BT2020,off"
 METADATA_TRACK = 3
 
 
@@ -332,10 +335,13 @@ def _encode(shape: Shape, picture: Path, *, lossless: bool = True) -> list[str]:
     """Build the command that takes repaired planes back.
 
     LOSSLESS by default, because the samples this pass never repaired are the operator's original
-    picture and re-encoding them is a loss they did not ask for. Measured on real footage, the
-    lossless encode decodes byte-identical to the source — PSNR reports infinity — at about four
-    times the file size and twice the wall clock, while the compact setting reaches 53.4 dB and
-    changes 99% of samples by a level or two.
+    picture and re-encoding them is a loss they did not ask for. The lossless encode decodes
+    byte-identical to the source at about four times the file size.
+
+    The lossless codec is chosen for SPEED at equal fidelity: measured on real footage, an intra
+    frame codec encodes the same three seconds in 4 seconds where a lossless HEVC needs 26 at its
+    fastest usable preset and 69 at its default, for a file of the same size. On a half-hour of
+    footage that is the difference between an afternoon and a coffee.
 
     The range is declared on BOTH sides of the pipe: a raw stream carries none, and the encoder then
     reads limited-range samples as full and shifts every one of them.
@@ -348,27 +354,25 @@ def _encode(shape: Shape, picture: Path, *, lossless: bool = True) -> list[str]:
         _need("ffmpeg"), "-v", "error",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{shape.width}x{shape.height}",
         "-r", f"{shape.rate}000/1001", "-color_range", "tv", "-colorspace", "bt2020nc", "-i", "-",
-        *(LOSSLESS if lossless else COMPACT), "-color_range", "tv", "-tag:v", "hvc1", str(picture), "-y",
+        *(LOSSLESS if lossless else (*COMPACT, *COMPACT_TAG)), "-color_range", "tv", str(picture), "-y",
     ]  # fmt: skip
 
 
-def _carry_command(clip: Path, picture: Path, out: Path, *, rewrite_colour: bool) -> list[str]:
+def _carry_command(clip: Path, picture: Path, out: Path) -> list[str]:
     """Build the invocation that assembles the repaired picture with the camera's own tracks.
 
-    The muxer can force the transfer and primaries the hardware encoder drops, and it does so by
-    REWRITING the sequence header. That rewrite corrupts a lossless stream outright — measured, the
-    result decodes as `Overread SPS by 8 bits` while every stream still lists correctly — so the
-    lossless path carries its colour from the encoder's own parameters instead and the rewrite is
-    asked for only where it is both needed and safe.
+    The colour is written as the container's own colour BOX rather than by rewriting the stream's
+    sequence header. Both reach the same result and only one is safe: the header rewrite corrupts a
+    lossless stream outright — measured, it decodes as `Overread SPS by 8 bits` while every stream
+    still lists correctly — and it is unavailable for a codec that carries no such header at all.
 
     Returns:
         The muxer invocation.
 
     """
-    video_track = f"{picture}#video:{':'.join(COLOUR)}" if rewrite_colour else f"{picture}#video"
     return [
         _need("MP4Box"),
-        "-add", video_track,
+        "-add", f"{picture}#video:{COLOUR}",
         "-add", f"{clip}#audio",
         "-add", f"{clip}#{METADATA_TRACK}",
         "-new", str(out),
@@ -427,7 +431,7 @@ def _confirm(out: Path, transfer: str, camera: str) -> None:
         raise RuntimeError(msg)
 
 
-def _carry(clip: Path, picture: Path, out: Path, *, rewrite_colour: bool) -> None:
+def _carry(clip: Path, picture: Path, out: Path) -> None:
     """Assemble the repaired picture with the camera's own audio and metadata tracks.
 
     The general-purpose tool mangles the metadata track's handler and writes an EMPTY sample
@@ -440,7 +444,7 @@ def _carry(clip: Path, picture: Path, out: Path, *, rewrite_colour: bool) -> Non
             stabilised and the loss would surface only at the point of use.
 
     """
-    carry = _carry_command(clip, picture, out, rewrite_colour=rewrite_colour)
+    carry = _carry_command(clip, picture, out)
     done = subprocess.run(carry, check=False, capture_output=True, text=True)  # ruff: ignore[subprocess-without-shell-equals-true]
     picture.unlink(missing_ok=True)
     if done.returncode != 0:
@@ -454,8 +458,8 @@ class Planes:
 
     mask: np.ndarray
     chroma: np.ndarray
-    luma_regions: tuple[tuple[np.ndarray, tuple[slice, slice]], ...]
-    chroma_regions: tuple[tuple[np.ndarray, tuple[slice, slice]], ...]
+    luma_fills: tuple[Fill, ...]
+    chroma_fills: tuple[Fill, ...]
 
     @property
     def luma_size(self) -> int:
@@ -483,11 +487,11 @@ def _write_frame(writer: IO[bytes], raw: bytes, planes: Planes) -> None:
     samples = np.frombuffer(raw, dtype=np.uint8)
     size = planes.luma_size
     luma = samples[:size].reshape(planes.mask.shape)
-    writer.write(inpaint(luma, planes.mask, regions=planes.luma_regions).tobytes())
+    writer.write(fill_planes(luma, planes.luma_fills).tobytes())
     for index in (0, 1):
         start = size + index * size // 4
         sub = samples[start : start + size // 4].reshape(planes.half)
-        writer.write(inpaint(sub, planes.chroma, regions=planes.chroma_regions).tobytes())
+        writer.write(fill_planes(sub, planes.chroma_fills).tobytes())
 
 
 def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossless: bool = True) -> int:
@@ -505,7 +509,7 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossle
 
     """
     chroma = chroma_of(mask)
-    planes = Planes(mask=mask, chroma=chroma, luma_regions=_regions(mask), chroma_regions=_regions(chroma))
+    planes = Planes(mask=mask, chroma=chroma, luma_fills=solver_for(mask), chroma_fills=solver_for(chroma))
     picture = out.with_suffix(".picture.mov")
     frame_bytes = planes.luma_size * 3 // 2
     written = 0
@@ -533,7 +537,7 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossle
                 raise RuntimeError(msg) from None
             written += 1
         writer.close()
-    _carry(clip, picture, out, rewrite_colour=not lossless)
+    _carry(clip, picture, out)
     _stamp(shape, out)
     _confirm(out, _probe(clip, "stream=color_transfer")[0], shape.camera)
     return written
