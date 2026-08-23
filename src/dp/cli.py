@@ -185,6 +185,24 @@ def _clips(directory: Path) -> list[Path]:
     return sorted(path for path in found if not path.stem.endswith("-fixed"))
 
 
+def _sensor_confirmation(shape: video.Shape, agree: np.ndarray) -> tuple[np.ndarray | None, video.Align | None]:
+    """Read this camera's still map and work out where its addresses land in the recorded frame.
+
+    A camera with no still map is served nothing rather than refused, since the video evidence
+    stands on its own and the map only ever raises confidence in it.
+
+    Returns:
+        The confirmed sites and the alignment behind them, or a pair of None when no map is stored.
+
+    """
+    stored = maps.path_for(shape.camera)
+    if not stored.is_file():
+        return None, None
+    sensor = np.load(stored)["mask"]
+    align = video.align_sensor(sensor, agree >= video.CORE, shape, CROP[1])
+    return video.sensor_sites(sensor, shape, align), align
+
+
 def video_build(args: argparse.Namespace) -> int:
     """Accumulate the fixed-pattern evidence a set of clips carries, and store its mask.
 
@@ -206,13 +224,16 @@ def video_build(args: argparse.Namespace) -> int:
             f"floor: a camera that does not move makes every edge agree with itself as hard as a defect does\n",
         )
         return 1
-    mask = video.build_mask(evidence.lean, evidence.frames)
+    agree = evidence.lean / max(evidence.frames, 1)
+    confirmed, align = _sensor_confirmation(shape, agree)
+    mask = video.build_mask(evidence.lean, evidence.frames, confirmed)
     target = maps.video_path_for(shape.name)
     target.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(target, mask=mask, lean=evidence.lean, strength=evidence.strength, frames=evidence.frames)
+    agreement = "" if align is None else f", sensor map explains {align.explained:.1%} of the confident samples"
     sys.stdout.write(
         f"ok {evidence.frames} frames of {len(clips)} clips, scene travelled {evidence.motion:.0f} px, "
-        f"{int(mask.sum())} samples -> {shape.name}\n",
+        f"{int(mask.sum())} samples{agreement} -> {shape.name}\n",
     )
     return 0
 

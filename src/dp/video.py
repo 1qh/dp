@@ -35,8 +35,20 @@ CHANNELS = 3
 MOTION_FLOOR = 8.0
 MOTION_SAMPLES = 25
 METADATA_TAG = "rtmd"
+ALIGN_SPAN = (-260, -160, -40, 20)
+ALIGN_NEIGHBOURHOOD = np.ones((3, 3), dtype=bool)
 VENDOR_BOX = b"meta"
 BOX_HEADER = 8
+
+
+@dataclass(frozen=True, slots=True)
+class Align:
+    """Where a sensor map lands in the recorded frame."""
+
+    scale: float
+    dy: int
+    dx: int
+    explained: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,20 +250,94 @@ def accumulate(clips: list[Path], shape: Shape, stride: int = 4) -> Evidence:
     return Evidence(frames=seen, lean=lean, strength=strength / max(seen, 1), motion=travelled)
 
 
-def build_mask(lean: np.ndarray, seen: int) -> np.ndarray:
+def build_mask(lean: np.ndarray, seen: int, confirmed: np.ndarray | None = None) -> np.ndarray:
     """Choose the samples a repair should replace.
 
     A confident CORE grown into whatever touches it and leans the same way at a weaker bar: one
     threshold cannot serve both jobs, and removing a defect's loud centre makes its weak skirt the
     most visible thing left.
 
+    A sample that clears only the weaker bar AND sits on a mapped sensor site is admitted as a core
+    too. That is not the bar being lowered: it is the same two-independent-representations rule the
+    still path already uses, where sign agreement is confirmed by a measurement of a different kind
+    before an address is trusted. Damage diluted by the camera's own downscaling lands just under a
+    bar chosen for a single clip, and the sensor map is what says it is damage rather than content.
+
     Returns:
         One boolean per luma sample.
 
     """
     agree = lean / max(seen, 1)
-    grown = ndimage.binary_propagation(agree >= CORE, mask=agree >= SKIRT)
+    seeds = agree >= CORE
+    if confirmed is not None:
+        seeds |= (agree >= SKIRT) & confirmed
+    grown = ndimage.binary_propagation(seeds, mask=agree >= SKIRT)
     return ndimage.binary_dilation(grown, iterations=GROW)
+
+
+def sensor_scale(sensor: np.ndarray, shape: Shape, crop: int) -> float:
+    """Derive how much the camera shrinks the sensor to reach the recorded frame.
+
+    The scale is geometry rather than a fitted number: the active area the photograph is made from
+    is the map minus its margins, and the recorded frame is that scaled down.
+
+    Returns:
+        The factor a sensor coordinate is multiplied by to reach a video one.
+
+    """
+    active = int(sensor.shape[1]) - 2 * crop
+    return float(shape.width / active)
+
+
+def align_sensor(sensor: np.ndarray, cores: np.ndarray, shape: Shape, crop: int) -> Align:
+    """Find where the sensor map lands in the recorded frame, by fitting its offsets to the evidence.
+
+    The scale is derived and only the offsets are searched, because the camera chooses which part of
+    the sensor a video reads and states it nowhere. The fit is scored against the samples the video
+    itself is most confident about, so it is the two representations agreeing rather than one
+    assuming the other.
+
+    Returns:
+        The alignment, carrying the fraction of confident samples it explains.
+
+    """
+    scale = sensor_scale(sensor, shape, crop)
+    sy, sx = np.nonzero(sensor)
+    vy, vx = np.nonzero(cores)
+    if not len(vy) or not len(sy):
+        return Align(scale=scale, dy=0, dx=0, explained=0.0)
+    py = np.rint(sy * scale).astype(np.int32)
+    px = np.rint(sx * scale).astype(np.int32)
+    rows = (vy[:, None] - py[None, :]).ravel()
+    cols = (vx[:, None] - px[None, :]).ravel()
+    inside = (rows >= ALIGN_SPAN[0]) & (rows < ALIGN_SPAN[1]) & (cols >= ALIGN_SPAN[2]) & (cols < ALIGN_SPAN[3])
+    if not inside.any():
+        return Align(scale=scale, dy=0, dx=0, explained=0.0)
+    span = ALIGN_SPAN[3] - ALIGN_SPAN[2]
+    votes = np.bincount(
+        (rows[inside] - ALIGN_SPAN[0]) * span + (cols[inside] - ALIGN_SPAN[2]),
+        minlength=(ALIGN_SPAN[1] - ALIGN_SPAN[0]) * span,
+    )
+    peak = int(np.argmax(votes))
+    found = Align(scale=scale, dy=peak // span + ALIGN_SPAN[0], dx=peak % span + ALIGN_SPAN[2], explained=0.0)
+    sites = sensor_sites(sensor, shape, found)
+    return Align(scale=scale, dy=found.dy, dx=found.dx, explained=float(sites[vy, vx].mean()))
+
+
+def sensor_sites(sensor: np.ndarray, shape: Shape, align: Align) -> np.ndarray:
+    """Draw the sensor map's own addresses into the recorded frame.
+
+    Returns:
+        One boolean per luma sample, true where a mapped sensor site lands.
+
+    """
+    sy, sx = np.nonzero(sensor)
+    ay = np.rint(sy * align.scale + align.dy).astype(np.int32)
+    ax = np.rint(sx * align.scale + align.dx).astype(np.int32)
+    keep = (ay >= 0) & (ay < shape.height) & (ax >= 0) & (ax < shape.width)
+    grid = np.zeros((shape.height, shape.width), dtype=bool)
+    grid[ay[keep], ax[keep]] = True
+    return ndimage.binary_dilation(grid, ALIGN_NEIGHBOURHOOD)
 
 
 def chroma_of(mask: np.ndarray) -> np.ndarray:

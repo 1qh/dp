@@ -281,3 +281,66 @@ def test_a_file_carrying_no_vendor_box_reads_as_none(tmp_path: Path) -> None:
     clip = tmp_path / "plain.mp4"
     clip.write_bytes((len(body) + 8).to_bytes(4, "big") + b"ftyp" + body)
     assert video.vendor_block(clip) is None
+
+
+def test_the_sensor_scale_is_derived_from_the_frame_rather_than_fitted() -> None:
+    """The camera shrinks its active area to the recorded frame, so the factor is geometry."""
+    sensor = np.zeros((4024, 6024), dtype=bool)
+    shape = Shape(camera="CAM", width=3840, height=2160, rate="24")
+    assert video.sensor_scale(sensor, shape, 12) == pytest.approx(0.64)
+
+
+def test_the_alignment_is_read_off_the_evidence_rather_than_searched() -> None:
+    """Read the alignment off the evidence.
+
+    Every confident sample votes for the offset joining it to a projected site, so the answer is the
+    offset the evidence itself carries.
+    """
+    sensor = np.zeros((4024, 6024), dtype=bool)
+    shape = Shape(camera="CAM", width=3840, height=2160, rate="24")
+    dy, dx = -207, -6
+    rows, cols = [400, 900, 1500, 2600], [800, 2000, 3500, 5000]
+    for r, c in zip(rows, cols, strict=True):
+        sensor[r, c] = True
+    cores = np.zeros((shape.height, shape.width), dtype=bool)
+    for r, c in zip(rows, cols, strict=True):
+        cores[round(r * 0.64) + dy, round(c * 0.64) + dx] = True
+    align = video.align_sensor(sensor, cores, shape, 12)
+    assert (align.dy, align.dx) == (dy, dx)
+    assert align.explained == pytest.approx(1.0)
+
+
+def test_an_out_of_range_pair_never_decides_the_alignment() -> None:
+    """Discard a pair outside the window rather than clipping it.
+
+    Clipping piles every distant pair onto the boundary, and distant pairs outnumber real ones so
+    heavily that the peak lands on the edge of the window explaining nothing.
+    """
+    sensor = np.zeros((4024, 6024), dtype=bool)
+    shape = Shape(camera="CAM", width=3840, height=2160, rate="24")
+    sensor[2000, 3000] = True
+    for row in range(0, 4000, 40):
+        sensor[row, 10] = True
+    cores = np.zeros((shape.height, shape.width), dtype=bool)
+    cores[round(2000 * 0.64) - 207, round(3000 * 0.64) - 6] = True
+    align = video.align_sensor(sensor, cores, shape, 12)
+    assert (align.dy, align.dx) == (-207, -6)
+
+
+def test_a_confirmed_sample_under_the_core_bar_is_admitted() -> None:
+    """Admit a sample two representations agree on.
+
+    Damage diluted by the camera's own downscaling lands under a bar chosen from a single clip, and
+    the sensor map is what separates it from scene content.
+    """
+    seen = 100
+    lean = np.zeros((40, 60), dtype=np.int32)
+    lean[10, 10] = int(video.SKIRT * seen) + 1
+    lean[20, 20] = int(video.SKIRT * seen) + 1
+    confirmed = np.zeros((40, 60), dtype=bool)
+    confirmed[10, 10] = True
+    plain = video.build_mask(lean, seen)
+    helped = video.build_mask(lean, seen, confirmed)
+    assert not bool(plain[10, 10]), "a sample under the core bar is not a seed on its own"
+    assert bool(helped[10, 10]), "a sample the sensor map confirms is a seed"
+    assert not bool(helped[20, 20]), "an unconfirmed sample under the bar stays out"
