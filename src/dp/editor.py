@@ -19,6 +19,7 @@ reason the still path solves Laplace rather than averaging.
 from __future__ import annotations
 
 import importlib
+import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the editor's own prompt is dismissed through the platform
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -37,6 +38,7 @@ STEPS = 10
 STEP = 3.0
 CHANNELS = (("Red", "r"), ("Green", "g"), ("Blue", "b"))
 MENU_NAME = "Repair sensor damage.py"
+RENDER_MENU_NAME = "Repair and render.py"
 
 
 MENU_SCRIPT = """\"\"\"Build this camera's sensor repair into every clip on the current timeline.
@@ -74,6 +76,78 @@ _say("Sensor repair" if done.returncode == 0 else "Sensor repair FAILED", out or
 """
 
 
+RENDER_SCRIPT = """\"\"\"Repair every clip on the current timeline, then start the render queue.
+
+The repair has to happen before an export or the export ships the damage, and a step that must be
+REMEMBERED before every render is the one that eventually is not. Folding the two together makes
+forgetting unrepresentable: the render is the repair.
+\"\"\"
+
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules")
+import DaVinciResolveScript as bmd  # noqa: E402
+
+DP = shutil.which("dp") or "{binary}"
+
+
+def _say(title, message):
+    try:
+        ui = fu.UIManager                                      # noqa: F821
+        disp = bmd.UIDispatcher(ui)
+        win = disp.AddWindow(
+            {{"WindowTitle": title, "ID": "dpmsg", "Geometry": [700, 400, 620, 200]}},
+            [ui.VGroup([ui.Label({{"ID": "L", "Text": message, "WordWrap": True}}),
+                        ui.Button({{"ID": "OK", "Text": "OK"}})])],
+        )
+        win.On.dpmsg.Close = lambda ev: disp.ExitLoop()
+        win.On.OK.Clicked = lambda ev: disp.ExitLoop()
+        win.Show(); disp.RunLoop(); win.Hide()
+    except Exception:
+        print(title + ": " + message)
+
+
+done = subprocess.run([DP, "editor"], capture_output=True, text=True, check=False)
+out = (done.stdout or "").strip() or (done.stderr or "").strip()
+if done.returncode != 0:
+    _say("Sensor repair FAILED - nothing rendered", out or "no output")
+    raise SystemExit(1)
+
+resolve = bmd.scriptapp("Resolve")
+project = resolve.GetProjectManager().GetCurrentProject()
+jobs = project.GetRenderJobList()
+if not jobs:
+    _say("Repaired, but nothing is queued", out + "\\n\\nAdd a render job on the Deliver page, then run this again.")
+    raise SystemExit(0)
+project.StartRendering([job["JobId"] for job in jobs])
+time.sleep(3)
+started = project.IsRenderingInProgress() or any(
+    project.GetRenderJobStatus(job["JobId"]).get("JobStatus") != "Ready" for job in jobs
+)
+if not started:
+    _say(
+        "Repaired, but the render did not start",
+        out + "\\n\\nThe editor refused to start the queue, which it does while a dialog is open "
+        "anywhere in the application. Close any open dialog and start the render yourself.",
+    )
+    raise SystemExit(1)
+_say("Repaired and rendering", out + "\\n\\nStarted " + str(len(jobs)) + " render job(s).")
+"""
+
+
+def render_menu_target() -> Path:
+    """Where the combined repair-and-render entry is written.
+
+    Returns:
+        The path, whether or not it exists yet.
+
+    """
+    return menu_target().with_name(RENDER_MENU_NAME)
+
+
 def menu_target() -> Path:
     """Where the editor looks for the scripts it offers under its own menu.
 
@@ -103,6 +177,7 @@ def install_menu(binary: str) -> Path:
         msg = f"no scripts folder at {target.parent}, so the editor would never show the entry"
         raise RuntimeError(msg)
     target.write_text(MENU_SCRIPT.format(binary=binary))
+    render_menu_target().write_text(RENDER_SCRIPT.format(binary=binary))
     return target
 
 
@@ -159,6 +234,21 @@ def _tools(comp: Any, kind: str) -> Iterator[Any]:  # ruff: ignore[any-type]
             yield tool
 
 
+def dismiss_file_dialog() -> None:
+    """Close the file browser the editor opens whenever a file-reading node is created.
+
+    Adding a loader makes the editor prompt for a clip, and that prompt is MODAL: it blocks every
+    scripting WRITE while reads keep answering, so the repair appears to work and the render that
+    follows is silently refused. The operator also meets a file browser they never asked for. There
+    is no way to create the node without the prompt, so it is dismissed the way a person would.
+    """
+    subprocess.run(
+        ["/usr/bin/osascript", "-e", 'tell application "System Events" to tell process "Resolve" to key code 53'],
+        check=False,
+        capture_output=True,
+    )
+
+
 def build(comp: Any, mask_png: Path) -> Any:  # ruff: ignore[any-type]
     """Wire the fill into one clip's composition, replacing whatever this tool built before.
 
@@ -180,6 +270,7 @@ def build(comp: Any, mask_png: Path) -> Any:  # ruff: ignore[any-type]
         raise RuntimeError(msg)
 
     mask = comp.AddTool("Loader")
+    dismiss_file_dialog()
     mask.Clip[1] = str(mask_png)
 
     def custom(expression: str, **images: Any) -> Any:  # ruff: ignore[any-type]

@@ -596,3 +596,35 @@ def test_a_clip_with_no_map_is_named_and_the_rest_are_still_repaired(
     assert masks.for_item(_FakeClip("other.mp4", str(foreign))) is None
     assert masks.served == {"CAM 3840x2160p24": 1}
     assert "other.mp4" in next(iter(masks.skipped.values()))
+
+
+def test_the_render_entry_repairs_before_it_renders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A step that must be remembered before every export is the one that eventually is not.
+
+    The combined entry has to refuse to render when the repair failed, or it would export the damage
+    it was invoked to remove.
+    """
+    folder = tmp_path / "Utility"
+    folder.mkdir()
+    monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
+    editor.install_menu("/opt/dp")
+    body = (folder / editor.RENDER_MENU_NAME).read_text()
+    compile(body, "render", "exec")
+    assert body.index('[DP, "editor"]') < body.index("StartRendering"), "the repair runs before the render"
+    assert "raise SystemExit(1)" in body, "a failed repair must stop the render"
+    assert "GetRenderJobList" in body, "it renders what is queued rather than inventing a job"
+
+
+def test_the_loader_prompt_is_dismissed_where_it_is_created() -> None:
+    """Creating a file-reading node makes the editor prompt for a clip, and that prompt is MODAL.
+
+    While it stands every scripting WRITE is refused and every read still answers, so the repair
+    looks like it worked and the render that follows is silently declined — and the operator meets a
+    file browser nobody asked for. Measured: the editor's page reads `deliver` before a loader is
+    added and None immediately after, until the prompt is dismissed.
+    """
+    source = Path(editor.__file__).read_text(encoding="utf-8")
+    created = source.index('comp.AddTool("Loader")')
+    dismissed = source.index("dismiss_file_dialog()", created)
+    used = source.index("mask.Clip[1]", created)
+    assert created < dismissed < used, "the prompt is dismissed before the loader is addressed"
