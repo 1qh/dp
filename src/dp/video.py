@@ -35,6 +35,7 @@ CHANNELS = 3
 MOTION_FLOOR = 8.0
 MOTION_SAMPLES = 25
 METADATA_TAG = "rtmd"
+DARK_LEVEL = 4.0
 ALIGN_SPAN = (-260, -160, -40, 20)
 ALIGN_NEIGHBOURHOOD = np.ones((3, 3), dtype=bool)
 VENDOR_BOX = b"meta"
@@ -79,6 +80,7 @@ class Evidence:
     lean: np.ndarray
     strength: np.ndarray
     motion: float
+    level: float
 
 
 def _probe(clip: Path, keys: str) -> list[str]:
@@ -232,6 +234,7 @@ def accumulate(clips: list[Path], shape: Shape, stride: int = 4) -> Evidence:
     lean = np.zeros((shape.height, shape.width), dtype=np.int32)
     strength = np.zeros((shape.height, shape.width), dtype=np.float32)
     seen = 0
+    brightness = 0.0
     travelled = 0.0
     for clip in clips:
         first: np.ndarray | None = None
@@ -240,6 +243,7 @@ def accumulate(clips: list[Path], shape: Shape, stride: int = 4) -> Evidence:
             value = response(frame)
             lean += np.sign(value).astype(np.int32)
             strength += value
+            brightness += float(frame.mean())
             seen += 1
             if first is None:
                 first = frame.copy()
@@ -247,7 +251,13 @@ def accumulate(clips: list[Path], shape: Shape, stride: int = 4) -> Evidence:
                 marks.append(frame.copy())
         if first is not None:
             travelled = max([travelled, *(_travel(first, seen_frame) for seen_frame in marks)])
-    return Evidence(frames=seen, lean=lean, strength=strength / max(seen, 1), motion=travelled)
+    return Evidence(
+        frames=seen,
+        lean=lean,
+        strength=strength / max(seen, 1),
+        motion=travelled,
+        level=brightness / max(seen, 1),
+    )
 
 
 def build_mask(lean: np.ndarray, seen: int, confirmed: np.ndarray | None = None) -> np.ndarray:

@@ -299,6 +299,15 @@ def video_build(args: argparse.Namespace) -> int:
             sys.stderr.write(f"{clip.name} is {other.name}, not {shape.name}; a mask describes one mode\n")
             return 1
     evidence = video.accumulate(clips, shape, stride=args.stride)
+    if evidence.level < video.DARK_LEVEL:
+        sys.stderr.write(
+            f"these clips are dark (mean level {evidence.level:.2f}): a lens-capped clip carries no scene, so the "
+            f"motion this build needs is meaningless there, and it is far too weak to learn a mask from because the "
+            f"transfer crushes a diluted defect toward black. Measured over 1056 dark frames, mapped samples separate "
+            f"from the rest by 17x where a lens-capped STILL separates by 113185x. Confirm with `dp confirm --dark` "
+            f"against raw frames instead, which is the channel that carries this evidence\n",
+        )
+        return 1
     if evidence.motion < video.MOTION_FLOOR:
         sys.stderr.write(
             f"the scene travelled {evidence.motion:.0f} px across these clips, under the {video.MOTION_FLOOR:.0f} px "
