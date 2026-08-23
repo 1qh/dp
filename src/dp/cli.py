@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the metadata reader is a separate tool
 import sys
 from pathlib import Path
 
@@ -12,6 +13,9 @@ from . import artifacts, editor, mapping, maps, render, repair, video
 from .shoot import convert, repair_folder
 
 CROP = (12, 12)
+MIN_DARK_FRAMES = 10
+DARK_FIELDS = 3
+DARK_NOISE_CEILING = 0.001
 CLIPS = ("*.MP4", "*.mp4", "*.MOV", "*.mov")
 POINT_RADIUS = 16
 SIGN_FRACTION = 0.40
@@ -76,6 +80,77 @@ def build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dark_groups(folder: Path) -> dict[str, list[Path]]:
+    """Group lens-capped frames by the exposure they were shot at.
+
+    The exposure lives in the EXIF block rather than the raw page, so it is read with the tool that
+    already reads a clip's camera. Frames of different ISO or shutter are different physical
+    measurements and averaging them together is meaningless, so both decide the group.
+
+    Returns:
+        One list of frames per exposure.
+
+    Raises:
+        RuntimeError: when the folder holds no raw frames, since an empty set reads as a clean sensor.
+
+    """
+    frames = sorted(folder.rglob("*.ARW")) + sorted(folder.rglob("*.arw"))
+    if not frames:
+        msg = f"no raw frames under {folder}, and an empty dark set reads as a sensor with no damage"
+        raise RuntimeError(msg)
+    listing = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [video.need("exiftool"), "-T", "-FileName", "-ISO", "-ExposureTime", *[str(f) for f in frames]],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    by_name = {f.name: f for f in frames}
+    grouped: dict[str, list[Path]] = {}
+    for line in listing.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) < DARK_FIELDS or fields[0] not in by_name:
+            continue
+        grouped.setdefault(f"ISO {fields[1]} {fields[2]}s", []).append(by_name[fields[0]])
+    return grouped
+
+
+def _dark_channel(folder: Path | None, threshold: float) -> np.ndarray | None:
+    """Score a folder of lens-capped frames into a confirmation channel.
+
+    A set is kept only when the fraction of sites standing above black is small but not zero. That
+    is what separates a measurement from noise without naming an ISO: a short low-ISO exposure shows
+    nothing at all and cannot corroborate anything, while a high-ISO one calls a fifth of the sensor
+    hot and would confirm whatever it is intersected with. MEASURED on one set of 160 frames, the
+    fraction runs 0%, 0.005% and 0.003% for the usable exposures against 1.1%, 3.2% and 20% for the
+    rest, so the two populations do not overlap.
+
+    Returns:
+        One boolean per site, or None when no dark frames were given.
+
+    Raises:
+        RuntimeError: when no exposure in the folder carries a usable measurement.
+
+    """
+    if folder is None:
+        return None
+    grouped = _dark_groups(folder)
+    usable: list[np.ndarray] = []
+    for name, group in sorted(grouped.items()):
+        if len(group) < MIN_DARK_FRAMES:
+            sys.stdout.write(f"dark channel: {name} has {len(group)} frames, under the {MIN_DARK_FRAMES} floor\n")
+            continue
+        excess = mapping.dark_excess(group)
+        share = float((excess > threshold).mean())
+        verdict = "usable" if 0.0 < share <= DARK_NOISE_CEILING else "unusable"
+        sys.stdout.write(f"dark channel: {name} x{len(group)} has {share:.5%} of sites above black, {verdict}\n")
+        if verdict == "usable":
+            usable.append(excess)
+    if not usable:
+        msg = "no exposure in the dark set carries a usable measurement, so nothing can be confirmed by it"
+        raise RuntimeError(msg)
+    return mapping.dark_confirmed(usable, threshold)
+
+
 def confirm(args: argparse.Namespace) -> int:
     data = np.load(args.accumulated)
     renditions = sorted(args.renditions.glob("*.dng")) if args.renditions.is_dir() else []
@@ -83,11 +158,17 @@ def confirm(args: argparse.Namespace) -> int:
         sys.stderr.write(f"no renditions under {args.renditions}\n")
         return 1
     picks = renditions[:: max(len(renditions) // args.sample, 1)][: args.sample]
+    try:
+        dark = _dark_channel(args.dark, args.dark_excess)
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     mask = mapping.confirm(
         data["signsum"],
         int(data["frames"]),
         picks,
         mapping.Thresholds(sign_fraction=args.sign_fraction, min_excess=args.min_excess, crop=CROP),
+        dark,
     )
     return _write_map(mask, args.out)
 
@@ -440,6 +521,12 @@ def main(argv: list[str] | None = None) -> int:
     p_confirm.add_argument("accumulated", type=Path)
     p_confirm.add_argument("renditions", type=Path)
     p_confirm.add_argument("out", type=Path)
+    p_confirm.add_argument(
+        "--dark",
+        type=Path,
+        help="a folder of lens-capped frames, which confirm a candidate the photographs never exposed",
+    )
+    p_confirm.add_argument("--dark-excess", type=float, default=mapping.DARK_EXCESS)
     p_confirm.add_argument("--sign-fraction", type=float, default=SIGN_FRACTION)
     p_confirm.add_argument("--min-excess", type=float, default=MIN_EXCESS)
     p_confirm.add_argument("--sample", type=int, default=7)

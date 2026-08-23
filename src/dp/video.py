@@ -394,7 +394,7 @@ COLOUR = "colr=nclx,BT2020,STDB67,BT2020,off"
 METADATA_TRACK = 3
 
 
-def _need(name: str) -> str:
+def need(name: str) -> str:
     """Resolve a required binary.
 
     Returns:
@@ -418,7 +418,7 @@ def _decode(clip: Path) -> list[str]:
         The decoder invocation.
 
     """
-    return [_need("ffmpeg"), "-v", "error", "-i", str(clip), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
+    return [need("ffmpeg"), "-v", "error", "-i", str(clip), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
 
 
 def _encode(shape: Shape, picture: Path, *, lossless: bool = True) -> list[str]:
@@ -441,7 +441,7 @@ def _encode(shape: Shape, picture: Path, *, lossless: bool = True) -> list[str]:
 
     """
     return [
-        _need("ffmpeg"), "-v", "error",
+        need("ffmpeg"), "-v", "error",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{shape.width}x{shape.height}",
         "-r", f"{shape.rate}000/1001", "-color_range", "tv", "-colorspace", "bt2020nc", "-i", "-",
         *(LOSSLESS if lossless else (*COMPACT, *COMPACT_TAG)), "-color_range", "tv", str(picture), "-y",
@@ -461,7 +461,7 @@ def _carry_command(clip: Path, picture: Path, out: Path) -> list[str]:
 
     """
     return [
-        _need("MP4Box"),
+        need("MP4Box"),
         "-add", f"{picture}#video:{COLOUR}",
         "-add", f"{clip}#audio",
         "-add", f"{clip}#{METADATA_TRACK}",
@@ -522,7 +522,7 @@ def metadata_digest(clip: Path) -> str | None:
     if index is None:
         return None
     done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-        [_need("ffmpeg"), "-v", "error", "-i", str(clip), "-map", f"0:{index}", "-c", "copy", "-f", "data", "-"],
+        [need("ffmpeg"), "-v", "error", "-i", str(clip), "-map", f"0:{index}", "-c", "copy", "-f", "data", "-"],
         check=False,
         capture_output=True,
     )
@@ -545,7 +545,7 @@ def _confirm(out: Path, transfer: str, camera: str, gyro: str | None, vendor: by
 
     """
     probe = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-        [_need("ffmpeg"), "-v", "error", "-i", str(out), "-frames:v", "1", "-f", "null", "-"],
+        [need("ffmpeg"), "-v", "error", "-i", str(out), "-frames:v", "1", "-f", "null", "-"],
         check=False,
         capture_output=True,
         text=True,

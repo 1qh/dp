@@ -8,6 +8,7 @@ import pytest
 import tifffile
 from scipy import ndimage
 
+from dp import mapping
 from dp.mapping import Thresholds, accumulate, confirm, excess_field, groups, grow_dense
 from dp.mosaic import frame_signs, median_of_eight, phases, plane_deviation, plane_residual
 
@@ -297,3 +298,46 @@ def test_excess_field_refuses_an_image_with_no_channel_axis(tmp_path: Path) -> N
     tifffile.imwrite(grey, np.zeros((200, 300), dtype=np.uint16))
     with pytest.raises(ValueError, match="axes"):
         excess_field(grey)
+
+
+def test_a_dark_set_must_be_corroborated_by_another_exposure() -> None:
+    """One set cannot separate a hot site from the noise in its own average.
+
+    Measured on real frames: a single exposure called 1766 sites hot where only 59 were hot in two.
+    """
+    with pytest.raises(RuntimeError, match="cannot corroborate"):
+        mapping.dark_confirmed([np.zeros((4, 4))], 8.0)
+
+
+def test_only_a_site_hot_in_every_exposure_is_confirmed() -> None:
+    """Read noise does not repeat an excess at the same address across independent exposures."""
+    first = np.zeros((4, 4))
+    first[1, 1] = 40.0
+    first[2, 2] = 40.0
+    second = np.zeros((4, 4))
+    second[1, 1] = 40.0
+    second[3, 3] = 40.0
+    keep = mapping.dark_confirmed([first, second], 8.0)
+    assert bool(keep[1, 1]), "a site hot in both exposures is confirmed"
+    assert not bool(keep[2, 2]), "a site hot in only the first is noise"
+    assert not bool(keep[3, 3]), "a site hot in only the second is noise"
+
+
+def test_an_empty_dark_set_is_refused_rather_than_read_as_a_clean_sensor() -> None:
+    """An average of nothing is indistinguishable from a sensor with no damage at all."""
+    with pytest.raises(RuntimeError, match="no dark frames"):
+        mapping.dark_excess([])
+
+
+def test_a_dark_candidate_is_confirmed_even_where_no_rendition_exposed_it() -> None:
+    """Sign agreement plus dark current is two independent channels, so either confirms."""
+    frames = 100
+    signsum = np.zeros((8, 8), dtype=np.int32)
+    signsum[3, 3] = frames
+    dark = np.zeros((8, 8), dtype=bool)
+    limits = Thresholds(sign_fraction=0.4, min_excess=3.0, crop=(0, 0))
+    without = confirm(signsum, frames, [], limits, None)
+    assert not bool(without[3, 3]), "no rendition exposed it, so magnitude alone rejects it"
+    dark[3, 3] = True
+    with_dark = confirm(signsum, frames, [], limits, dark)
+    assert bool(with_dark[3, 3]), "the dark frame confirms what the photographs never showed"

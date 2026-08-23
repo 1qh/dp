@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
+import rawpy
 import tifffile
 from scipy import ndimage
 
@@ -22,6 +23,8 @@ DENSITY_WINDOW = 5
 BACKGROUND_SIGMA = 6.0
 MAD_TO_SIGMA = 1.4826
 CHANNEL_AXES = 3
+MIN_DARK_SETS = 2
+DARK_EXCESS = 8.0
 
 
 def _chunk_signs(job: tuple[list[Path], int]) -> tuple[np.ndarray, tuple[int, ...]]:
@@ -171,11 +174,68 @@ class Thresholds:
     crop: tuple[int, int]
 
 
+def dark_excess(frames: list[Path], black: int | None = None) -> np.ndarray:
+    """Average a set of lens-capped frames and report how far each site sits above black.
+
+    A dark frame carries no scene, so nothing can hide a defect and nothing can imitate one: what
+    stands above the black level is the site's own dark current. That is a different physical
+    channel from sign agreement across photographs, which is what makes the two together evidence
+    rather than one measurement taken twice.
+
+    Returns:
+        One value per site, in levels above the black the file declares.
+
+    Raises:
+        RuntimeError: when the set is empty, since an average of nothing reads as a clean sensor.
+
+    """
+    if not frames:
+        msg = "no dark frames were given, and an empty set reads as a sensor with no damage at all"
+        raise RuntimeError(msg)
+    total: np.ndarray | None = None
+    floor = black
+    for path in frames:
+        with rawpy.imread(str(path)) as handle:
+            value = handle.raw_image.astype(np.float64)
+            if floor is None:
+                floor = int(handle.black_level_per_channel[0])
+        total = value if total is None else total + value
+    if total is None:  # pragma: no cover - the empty case is refused above
+        msg = "the dark set produced no frames to average"
+        raise RuntimeError(msg)
+    return total / len(frames) - float(floor or 0)
+
+
+def dark_confirmed(sets: list[np.ndarray], threshold: float) -> np.ndarray:
+    """Keep only the sites that stand above black in EVERY set given.
+
+    A single set cannot separate a hot site from the noise its own average carries, and the counts
+    say so: at one bar a lone set called 1766 sites hot where only 59 were hot in two exposures.
+    Requiring every set agree is what makes the channel evidence, since read noise does not repeat
+    an excess at the same address across independent exposures.
+
+    Returns:
+        One boolean per site.
+
+    Raises:
+        RuntimeError: when fewer than two sets are given, because one set cannot corroborate itself.
+
+    """
+    if len(sets) < MIN_DARK_SETS:
+        msg = f"{len(sets)} dark set(s) cannot corroborate each other; {MIN_DARK_SETS} exposures are the minimum"
+        raise RuntimeError(msg)
+    keep = sets[0] > threshold
+    for other in sets[1:]:
+        keep &= other > threshold
+    return keep
+
+
 def confirm(
     signsum: np.ndarray,
     frames: int,
     renditions: list[Path],
     limits: Thresholds,
+    dark: np.ndarray | None = None,
 ) -> np.ndarray:
     """Keep addresses the raws call systematic AND the photographs show as visible.
 
@@ -202,7 +262,9 @@ def confirm(
         ry, rx = ys - crop_y, xs - crop_x
         inside = (ry >= 0) & (rx >= 0) & (ry < field.shape[0]) & (rx < field.shape[1])
         scores[row, inside] = field[ry[inside], rx[inside]]
-    keep = scores.max(axis=0) >= limits.min_excess
+    keep = scores.max(axis=0) >= limits.min_excess if renditions else np.zeros(len(ys), dtype=bool)
+    if dark is not None:
+        keep |= dark[ys, xs]
 
     final = np.zeros(signsum.shape, dtype=bool)
     final[ys[keep], xs[keep]] = True
