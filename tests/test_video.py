@@ -354,10 +354,18 @@ def test_a_dark_clip_is_refused_for_being_dark_rather_than_still() -> None:
     """
     assert video.DARK_LEVEL > 0, "a dark clip is told apart by its level, so the floor must be real"
     dark = Evidence(
-        frames=10, lean=np.zeros((4, 4), np.int32), strength=np.zeros((4, 4), np.float32), motion=0.0, level=0.58,
+        frames=10,
+        lean=np.zeros((4, 4), np.int32),
+        strength=np.zeros((4, 4), np.float32),
+        motion=0.0,
+        level=0.58,
     )
     lit = Evidence(
-        frames=10, lean=np.zeros((4, 4), np.int32), strength=np.zeros((4, 4), np.float32), motion=104.0, level=61.0,
+        frames=10,
+        lean=np.zeros((4, 4), np.int32),
+        strength=np.zeros((4, 4), np.float32),
+        motion=104.0,
+        level=61.0,
     )
     assert dark.level < video.DARK_LEVEL, "the operator's own dark clips measure 0.58"
     assert lit.level > video.DARK_LEVEL, "an ordinary clip is far above it"
