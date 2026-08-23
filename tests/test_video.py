@@ -369,3 +369,44 @@ def test_a_dark_clip_is_refused_for_being_dark_rather_than_still() -> None:
     )
     assert dark.level < video.DARK_LEVEL, "the operator's own dark clips measure 0.58"
     assert lit.level > video.DARK_LEVEL, "an ordinary clip is far above it"
+
+
+class _FakeTimeline:
+    """A timeline whose clips sit on more than one video track."""
+
+    def __init__(self, tracks: dict[int, list[str]]) -> None:
+        self._tracks = tracks
+
+    def GetTrackCount(self, kind: str) -> int:  # ruff: ignore[invalid-function-name]
+        """Report how many tracks of a kind the timeline holds.
+
+        Returns:
+            The count the editor would report.
+
+        """
+        return len(self._tracks) if kind == "video" else 0
+
+    def GetItemListInTrack(self, kind: str, index: int) -> list[str]:  # ruff: ignore[invalid-function-name]
+        """Report the clips on one track.
+
+        Returns:
+            The clips, as the editor would give them.
+
+        """
+        return self._tracks.get(index, []) if kind == "video" else []
+
+
+def test_every_video_track_is_repaired_not_just_the_first() -> None:
+    """Walk every video track.
+
+    A clip on a second track is ordinary, and repairing only the first leaves it damaged while the
+    run still reports success, which is the silent half of a partial repair.
+    """
+    timeline = _FakeTimeline({1: ["a", "b"], 2: ["c"], 3: ["d", "e"]})
+    assert editor._video_items(timeline) == ["a", "b", "c", "d", "e"]
+
+
+def test_a_track_the_editor_reports_empty_is_survived() -> None:
+    """An empty track answers with nothing rather than a list, and must not end the walk."""
+    timeline = _FakeTimeline({1: ["a"], 2: [], 3: ["b"]})
+    assert editor._video_items(timeline) == ["a", "b"]

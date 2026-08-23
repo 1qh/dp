@@ -139,15 +139,32 @@ def build(comp: Any, mask_png: Path) -> Any:  # ruff: ignore[any-type]
     return state
 
 
+def _video_items(timeline: Any) -> list[Any]:  # ruff: ignore[any-type]
+    """Every clip on every video track, not just the first.
+
+    A clip on a second track is ordinary — an insert, a cutaway, a plate — and repairing only the
+    first track leaves it damaged while the run reports success, which is the silent half of a
+    partial repair.
+
+    Returns:
+        One item per clip across all video tracks.
+
+    """
+    items: list[Any] = []
+    for track in range(1, int(timeline.GetTrackCount("video")) + 1):
+        items.extend(timeline.GetItemListInTrack("video", track) or [])
+    return items
+
+
 def clip_paths(timeline: Any) -> list[Path]:  # ruff: ignore[any-type]
-    """Read the file behind every clip on the timeline's first video track.
+    """Read the file behind every clip on every video track.
 
     Returns:
         One path per clip, skipping any the editor cannot name a file for.
 
     """
     found: list[Path] = []
-    for item in timeline.GetItemListInTrack("video", 1):
+    for item in _video_items(timeline):
         pool = item.GetMediaPoolItem()
         named = pool.GetClipProperty("File Path") if pool else None
         if named:
@@ -168,7 +185,7 @@ def apply_to_timeline(timeline: Any, mask_png: Path) -> int:  # ruff: ignore[any
         RuntimeError: when a clip's composition cannot be reached at all.
 
     """
-    items = timeline.GetItemListInTrack("video", 1)
+    items = _video_items(timeline)
     for item in items:
         comp = item.GetFusionCompByIndex(1) or item.AddFusionComp()
         if comp is None:
