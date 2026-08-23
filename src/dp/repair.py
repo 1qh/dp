@@ -24,6 +24,7 @@ class PlanePlan:
     damaged: np.ndarray
     unserved: np.ndarray
     regions: tuple[tuple[np.ndarray, tuple[slice, slice]], ...]
+    fills: tuple[Fill, ...]
 
 
 def _regions(damaged: np.ndarray) -> tuple[tuple[np.ndarray, tuple[slice, slice]], ...]:
@@ -59,8 +60,9 @@ def cropped(mask: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
 def plan(mask: np.ndarray) -> tuple[PlanePlan, ...]:
     """Work out everything the map alone decides, once, rather than per frame.
 
-    Which sites are damaged, which of them no undamaged pair can serve, and where the clusters that
-    need filling sit are all properties of the MAP — identical for every frame it is applied to.
+    Which sites are damaged, which of them no undamaged pair can serve, where the clusters that need
+    filling sit, and the FACTORISED system that fills them are all properties of the MAP — identical
+    for every frame it is applied to.
     Recomputing them per frame was over a third of a repair, and a shoot applies one map to hundreds.
 
 
@@ -83,6 +85,7 @@ def plan(mask: np.ndarray) -> tuple[PlanePlan, ...]:
                     damaged=damaged,
                     unserved=unserved,
                     regions=regions,
+                    fills=solver_for(unserved) if regions else (),
                 ),
             )
     return tuple(plans)
@@ -208,7 +211,7 @@ def repair_mosaic(
         dy, dx = step.offset
         plane, _unserved = repair_plane(out[dy::2, dx::2], step.damaged, step.sites)
         if step.regions:
-            plane = inpaint(plane.astype(raw.dtype), step.unserved, regions=step.regions).astype(np.float32)
+            plane = fill_planes(plane.astype(raw.dtype), step.fills).astype(np.float32)
         out[dy::2, dx::2] = plane
     return np.clip(out, 0, np.iinfo(raw.dtype).max).astype(raw.dtype), sites
 
@@ -277,6 +280,24 @@ def _write_strips(path: Path, pixels: np.ndarray, layout: StripLayout) -> None:
         raise RuntimeError(msg)
 
 
+def _confirm_written(path: Path, expected: np.ndarray) -> None:
+    """Read the patched mosaic back and require it to be what was written.
+
+    A count of changed samples says the repair RAN and nothing about what reached the file — the
+    strip offsets are read from the container and written back into it, so a wrong one lands the
+    picture somewhere else and still reports success. The file is the only thing that answers.
+
+    Raises:
+        RuntimeError: when the mosaic on disk is not the mosaic that was written.
+
+    """
+    with tifffile.TiffFile(path) as handle:
+        written = mosaic_page(handle).asarray()
+    if written.shape != expected.shape or not np.array_equal(written, expected):
+        msg = f"{path.name}: the patched mosaic read back different from what was written"
+        raise RuntimeError(msg)
+
+
 def patch_dng(path: Path, mask: np.ndarray, prepared: tuple[PlanePlan, ...] | None = None) -> tuple[int, int]:
     """Repair the mosaic inside a DNG by writing its pixel bytes back where they were read.
 
@@ -314,6 +335,7 @@ def patch_dng(path: Path, mask: np.ndarray, prepared: tuple[PlanePlan, ...] | No
         return sites, 0
 
     _write_strips(path, fixed, StripLayout(offsets, counts, itemsize))
+    _confirm_written(path, fixed)
     return sites, changed
 
 

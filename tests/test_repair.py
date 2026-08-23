@@ -1,10 +1,27 @@
 # Copyright (c) dp contributors. Licensed under the MIT License.
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
+import tifffile
 
-from dp.repair import _regions, _relax, fill_planes, inpaint, plan, repair_mosaic, repair_plane, solver_for
+from dp.repair import (
+    CFA_PHOTOMETRIC,
+    _confirm_written,
+    _regions,
+    _relax,
+    fill_planes,
+    inpaint,
+    plan,
+    repair_mosaic,
+    repair_plane,
+    solver_for,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 RNG = np.random.default_rng(1)
 
@@ -167,3 +184,15 @@ def test_the_factorised_fill_answers_exactly_as_the_relaxation_does() -> None:
     relaxed = inpaint(frame, damaged, regions=_regions(damaged))
     solved = fill_planes(frame, solver_for(damaged))
     assert np.array_equal(relaxed, solved)
+
+
+def test_a_patched_mosaic_is_read_back_rather_than_counted(tmp_path: Path) -> None:
+    """A count says the repair ran; only the file says what reached it."""
+    pixels = np.arange(64 * 64, dtype=np.uint16).reshape(64, 64)
+    path = tmp_path / "frame.dng"
+    tifffile.imwrite(path, pixels, photometric=CFA_PHOTOMETRIC)
+    _confirm_written(path, pixels)
+    wrong = pixels.copy()
+    wrong[10, 10] += 1
+    with pytest.raises(RuntimeError, match="read back different"):
+        _confirm_written(path, wrong)
