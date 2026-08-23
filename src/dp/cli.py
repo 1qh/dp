@@ -118,7 +118,8 @@ def emit(args: argparse.Namespace) -> int:
         return 1
     phase = artifacts.bayer_phase(pattern, colour)
 
-    artifacts.write_mask(mask, args.outdir / "mask.pgm")
+    rendered = artifacts.rendered_frame(mask, CROP)
+    artifacts.write_mask(rendered, args.outdir / "mask.pgm")
     name = artifacts.badpixels_filename(args.make, args.model)
     count = artifacts.write_badpixels(mask, args.outdir / name)
     blob = artifacts.opcode_list(mask, phase)

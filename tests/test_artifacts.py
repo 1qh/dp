@@ -1,18 +1,21 @@
 # Copyright (c) dp contributors. Licensed under the MIT License.
 from __future__ import annotations
 
+import argparse
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import pytest
 
+from dp import cli
 from dp.artifacts import (
     badpixels_filename,
     bayer_phase,
     decode_opcode_list,
     fix_bad_pixels_list,
     opcode_list,
+    rendered_frame,
     write_badpixels,
     write_mask,
 )
@@ -31,6 +34,28 @@ def read_pgm(path: Path) -> np.ndarray:
     header, body = blob.split(b"255\n", 1)
     width, height = (int(token) for token in header.split(b"\n")[1].split())
     return np.frombuffer(body, dtype=np.uint8).reshape(height, width)
+
+
+def test_mask_artifact_is_in_the_rendered_frame_not_the_raw_one() -> None:
+    """Ship the mask in the frame the photograph is in.
+
+    The reviewer compares the mask against the photograph, so the margins every later stage drops
+    have to be gone. A mask in the raw frame is the same picture at the wrong size and every address
+    inside it is offset, which is the one failure the operator cannot see by looking.
+    """
+    crop = (12, 12)
+    mask = np.zeros((4024, 6024), dtype=bool)
+    mask[crop[0] + 7, crop[1] + 9] = True
+    rendered = rendered_frame(mask, crop)
+    assert rendered.shape == (4000, 6000)
+    assert bool(rendered[7, 9])
+    assert int(rendered.sum()) == 1
+
+
+def test_rendered_frame_refuses_a_crop_that_would_leave_nothing() -> None:
+    """A crop wider than the map yields an empty or reversed slice rather than an error."""
+    with pytest.raises(ValueError, match="leaves nothing"):
+        rendered_frame(np.zeros((10, 10), dtype=bool), (5, 5))
 
 
 def test_mask_matches_the_frame_dimensions_exactly(tmp_path: Path) -> None:
@@ -114,3 +139,33 @@ def test_badpixels_time_field_is_opt_in(tmp_path: Path) -> None:
 
 def test_sidecar_is_named_as_the_camera_reports_itself() -> None:
     assert badpixels_filename("SONY", "ILCE-7C") == "SONY ILCE-7C.badpixels"
+
+
+def test_emit_writes_its_mask_in_the_rendered_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bind the frame choice to emit itself.
+
+    The frame the mask ships in is emit's own choice, so a test on the cropping helper alone stays
+    green when emit stops calling it. This drives emit and reads the header it actually wrote.
+    """
+    crop_y, crop_x = cli.CROP
+    mask = np.zeros((4024, 6024), dtype=bool)
+    mask[crop_y + 7, crop_x + 9] = True
+    map_path = tmp_path / "map.npz"
+    np.savez_compressed(map_path, mask=mask)
+
+    class _Handle:
+        raw_pattern = RGGB
+        color_desc = b"RGBG"
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    monkeypatch.setattr(cli.rawpy, "imread", lambda _: _Handle())
+    out = tmp_path / "out"
+    args = argparse.Namespace(map=map_path, reference=tmp_path / "ref.dng", outdir=out, make="Make", model="Model")
+    assert cli.emit(args) == 0
+    header = (out / "mask.pgm").read_bytes().split(b"\n")[1]
+    assert header == b"6000 4000", f"emit wrote {header!r}, so the mask is not in the rendered frame"

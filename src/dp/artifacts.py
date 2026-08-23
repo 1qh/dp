@@ -15,6 +15,28 @@ OPCODE_FLAGS = 0
 BAYER_OFFSET = 4
 
 
+def rendered_frame(mask: np.ndarray, crop: tuple[int, int]) -> np.ndarray:
+    """Take the map into the frame the operator's own rendered image is in.
+
+    The map is in the raw mosaic's frame and the reviewer compares against the photograph they know,
+    so the mask artifact is cropped by the same margins every later stage drops. The sidecar and the
+    opcode stay in the raw frame, because that is the frame those formats document.
+
+    Returns:
+        The map cropped to the rendered image's dimensions.
+
+    Raises:
+        ValueError: When the crop would leave no frame at all.
+
+    """
+    crop_y, crop_x = crop
+    height, width = mask.shape
+    if crop_y * 2 >= height or crop_x * 2 >= width:
+        message = f"a crop of {crop} leaves nothing of a {height}x{width} map"
+        raise ValueError(message)
+    return mask[crop_y : height - crop_y, crop_x : width - crop_x]
+
+
 def write_mask(mask: np.ndarray, path: Path) -> None:
     """Write the mask at the frame's own dimensions, one lit pixel per damaged site."""
     height, width = mask.shape
