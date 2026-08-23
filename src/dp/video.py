@@ -11,6 +11,7 @@ and nothing in a scene can do that.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the decoder and muxer are separate tools
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ GROW = 2
 CHANNELS = 3
 MOTION_FLOOR = 8.0
 MOTION_SAMPLES = 25
+METADATA_TAG = "rtmd"
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,14 +405,55 @@ def _stamp(source: Shape, out: Path) -> None:
     )
 
 
-def _confirm(out: Path, transfer: str, camera: str) -> None:
-    """Decode a frame of the finished file and check it kept the source's transfer and camera.
+def metadata_digest(clip: Path) -> str | None:
+    """Hash the camera's own metadata track, the one a stabiliser reads.
 
-    Listing the streams is not enough: a corrupted sequence header still enumerates correctly and
-    fails only when something tries to READ it, which is at the point of use.
+    Returns:
+        The digest of the track's payload, or None when the file carries no such track.
 
     Raises:
-        RuntimeError: when the result cannot be decoded or lost its transfer.
+        RuntimeError: when the prober is absent, since a silent skip would read as a clip carrying
+            no metadata track at all, which is the reading that disables the guard built on it.
+
+    """
+    binary = shutil.which("ffprobe")
+    if binary is None:
+        msg = "ffprobe is not installed, so no clip can be identified"
+        raise RuntimeError(msg)
+    listing = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [binary, "-v", "error", "-show_entries", "stream=index,codec_tag_string", "-of", "csv=p=0", str(clip)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    index = None
+    for line in listing.stdout.strip().splitlines():
+        fields = line.split(",")
+        if len(fields) == 2 and fields[1] == METADATA_TAG:  # ruff: ignore[magic-value-comparison]
+            index = fields[0]
+    if index is None:
+        return None
+    done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [_need("ffmpeg"), "-v", "error", "-i", str(clip), "-map", f"0:{index}", "-c", "copy", "-f", "data", "-"],
+        check=False,
+        capture_output=True,
+    )
+    if done.returncode != 0 or not done.stdout:
+        return None
+    return hashlib.sha256(done.stdout).hexdigest()
+
+
+def _confirm(out: Path, transfer: str, camera: str, gyro: str | None) -> None:
+    """Decode a frame of the finished file and check it kept the source's transfer, camera and gyro.
+
+    Listing the streams is not enough: a corrupted sequence header still enumerates correctly and
+    fails only when something tries to READ it, which is at the point of use. The metadata track is
+    the same shape of failure one layer along — a muxer can copy its payload byte-identical while
+    losing the declaration that makes it readable, so the payload is hashed and the track is required
+    to still declare itself.
+
+    Raises:
+        RuntimeError: when the result cannot be decoded, or lost its transfer, camera or gyro track.
 
     """
     probe = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
@@ -428,6 +471,9 @@ def _confirm(out: Path, transfer: str, camera: str) -> None:
         raise RuntimeError(msg)
     if identify(out).camera != camera:
         msg = f"{out.name}: names no camera, so nothing downstream can tell which sensor it came from"
+        raise RuntimeError(msg)
+    if gyro is not None and metadata_digest(out) != gyro:
+        msg = f"{out.name}: the camera's metadata track did not survive, so a stabiliser has nothing to read"
         raise RuntimeError(msg)
 
 
@@ -508,6 +554,7 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossle
         RuntimeError: when either pipe fails to open.
 
     """
+    gyro = metadata_digest(clip)
     chroma = chroma_of(mask)
     planes = Planes(mask=mask, chroma=chroma, luma_fills=solver_for(mask), chroma_fills=solver_for(chroma))
     picture = out.with_suffix(".picture.mov")
@@ -539,5 +586,5 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossle
         writer.close()
     _carry(clip, picture, out)
     _stamp(shape, out)
-    _confirm(out, _probe(clip, "stream=color_transfer")[0], shape.camera)
+    _confirm(out, _probe(clip, "stream=color_transfer")[0], shape.camera, gyro)
     return written

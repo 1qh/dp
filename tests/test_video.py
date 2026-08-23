@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from dp import editor
+from dp import editor, video
 from dp.video import (
     Shape,
     _carry_command,
@@ -219,3 +219,22 @@ def test_the_mask_image_is_rewritten_when_the_map_changes(tmp_path: Path, monkey
     np.savez_compressed(tmp_path / "CAM 60x40.video.npz", mask=grown)
     again = editor.mask_image("CAM 60x40")
     assert int((np.array(Image.open(again).convert("L")) > 0).sum()) == 2
+
+
+def test_a_lost_gyro_track_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The payload can survive byte-identical while the declaration that makes it readable is lost.
+
+    A stabiliser is what discovers that, at the point of use, long after the repair was called done.
+    """
+    out = tmp_path / "repaired.mp4"
+    out.write_bytes(b"not a real clip")
+    monkeypatch.setattr(video, "_probe", lambda *_: ["arib-std-b67"])
+    monkeypatch.setattr(video, "identify", lambda _: Shape(width=3840, height=2160, rate="24", camera="CAM"))
+    monkeypatch.setattr(video, "metadata_digest", lambda _: "a-different-digest")
+    monkeypatch.setattr(
+        video.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="metadata track did not survive"):
+        video._confirm(out, "arib-std-b67", "CAM", "the-source-digest")
