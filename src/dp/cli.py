@@ -5,6 +5,7 @@ import argparse
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the metadata reader is a separate tool
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import rawpy
@@ -434,6 +435,28 @@ def _timeline_mode(timeline: object) -> str:
     return modes.pop()
 
 
+def _report_coverage(timeline: Any, mask_png: Path, mode: str) -> int:  # ruff: ignore[any-type]
+    """Say whether every clip on the timeline already carries the repair, and change nothing.
+
+    A clip added after the repair was built carries none, and nothing about the timeline says so, so
+    the export is where it would be discovered — which is the most expensive place to find it.
+
+    Returns:
+        The process status.
+
+    """
+    carried, missing = editor.coverage(timeline, mask_png)
+    if missing:
+        named = ", ".join(missing)
+        sys.stderr.write(
+            f"{len(missing)} of {carried + len(missing)} clips carry no repair on timeline "
+            f"{timeline.GetName()}: {named}. Run `dp editor` before exporting, or the export ships the damage\n",
+        )
+        return 1
+    sys.stdout.write(f"ok all {carried} clips carry the fill for {mode} on {timeline.GetName()}\n")
+    return 0
+
+
 def editor_fix(args: argparse.Namespace) -> int:
     """Build the repair into every clip on the editor's open timeline.
 
@@ -458,10 +481,12 @@ def editor_fix(args: argparse.Namespace) -> int:
     try:
         mode = args.mode or _timeline_mode(timeline)
         mask_png = editor.mask_image(mode)
-        built = editor.apply_to_timeline(timeline, mask_png)
+        built = 0 if args.check else editor.apply_to_timeline(timeline, mask_png)
     except RuntimeError as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
+    if args.check:
+        return _report_coverage(timeline, mask_png, mode)
     sys.stdout.write(f"ok {built} clips carry the fill for {mode} on timeline {timeline.GetName()}\n")
     return 0
 
@@ -499,6 +524,11 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
 
     p_editor = sub.add_parser("editor", help="build the repair into the clips on the open timeline")
     p_editor.add_argument("--mode", help="the readout mode to repair, when the clips do not name one")
+    p_editor.add_argument(
+        "--check",
+        action="store_true",
+        help="report whether every clip already carries the repair, and change nothing",
+    )
     p_editor.set_defaults(handler=editor_fix)
 
 

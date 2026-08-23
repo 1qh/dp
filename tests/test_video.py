@@ -410,3 +410,95 @@ def test_a_track_the_editor_reports_empty_is_survived() -> None:
     """An empty track answers with nothing rather than a list, and must not end the walk."""
     timeline = _FakeTimeline({1: ["a"], 2: [], 3: ["b"]})
     assert editor._video_items(timeline) == ["a", "b"]
+
+
+class _FakeTool:
+    """A Fusion node that reports a registry id and one input."""
+
+    def __init__(self, reg: str, clip: str = "") -> None:
+        self._reg = reg
+        self._clip = clip
+
+    def GetAttrs(self, _name: str) -> str:  # ruff: ignore[invalid-function-name]
+        """Report the node's registry id.
+
+        Returns:
+            The id the editor matches on.
+
+        """
+        return self._reg
+
+    def GetInput(self, _name: str) -> str:  # ruff: ignore[invalid-function-name]
+        """Report the file the node loads.
+
+        Returns:
+            The clip path.
+
+        """
+        return self._clip
+
+
+class _FakeComp:
+    """A composition holding a fixed set of nodes."""
+
+    def __init__(self, tools: list[_FakeTool]) -> None:
+        self._tools = tools
+
+    def GetToolList(self) -> dict[int, _FakeTool]:  # ruff: ignore[invalid-function-name]
+        """Report every node.
+
+        Returns:
+            The nodes by index.
+
+        """
+        return dict(enumerate(self._tools))
+
+
+class _FakeItem:
+    """A timeline clip carrying zero or more compositions."""
+
+    def __init__(self, name: str, comps: list[_FakeComp]) -> None:
+        self._name = name
+        self._comps = comps
+
+    def GetName(self) -> str:  # ruff: ignore[invalid-function-name]
+        """Report the clip's name.
+
+        Returns:
+            The name.
+
+        """
+        return self._name
+
+    def GetFusionCompCount(self) -> int:  # ruff: ignore[invalid-function-name]
+        """Report how many compositions the clip carries.
+
+        Returns:
+            The count.
+
+        """
+        return len(self._comps)
+
+    def GetFusionCompByIndex(self, index: int) -> _FakeComp | None:  # ruff: ignore[invalid-function-name]
+        """Report one composition.
+
+        Returns:
+            The composition, or None past the end.
+
+        """
+        return self._comps[index - 1] if 1 <= index <= len(self._comps) else None
+
+
+def test_a_clip_added_after_the_repair_is_named_rather_than_exported_damaged() -> None:
+    """The export is the most expensive place to discover a clip nobody repaired.
+
+    A clip carrying somebody else's composition is not carrying this repair either, so the marker is
+    the loader pointing at the mask rather than the mere presence of a composition.
+    """
+    mask = Path("/maps/CAM.video.png")
+    ours = _FakeItem("repaired.MP4", [_FakeComp([_FakeTool("Loader", str(mask))])])
+    bare = _FakeItem("added-later.MP4", [])
+    foreign = _FakeItem("has-other-comp.MP4", [_FakeComp([_FakeTool("Loader", "/somewhere/else.png")])])
+    assert editor.carries_fill(ours, mask)
+    assert not editor.carries_fill(bare, mask)
+    assert not editor.carries_fill(foreign, mask), "another composition is not this repair"

@@ -172,6 +172,46 @@ def clip_paths(timeline: Any) -> list[Path]:  # ruff: ignore[any-type]
     return found
 
 
+def carries_fill(item: Any, mask_png: Path) -> bool:  # ruff: ignore[any-type]
+    """Say whether one clip already carries the fill this tool builds.
+
+    The marker is the loader pointing at the mask, because that is the one node no other composition
+    would have — a clip carrying somebody else's comp is not carrying this repair.
+
+    Returns:
+        True when the clip's composition loads the given mask.
+
+    """
+    for index in range(1, int(item.GetFusionCompCount()) + 1):
+        comp = item.GetFusionCompByIndex(index)
+        if comp is None:
+            continue
+        for tool in comp.GetToolList().values():
+            if "Loader" in str(tool.GetAttrs("TOOLS_RegID")) and str(tool.GetInput("Clip")) == str(mask_png):
+                return True
+    return False
+
+
+def coverage(timeline: Any, mask_png: Path) -> tuple[int, list[str]]:  # ruff: ignore[any-type]
+    """Count the clips carrying the fill, and name the ones that do not.
+
+    A clip added after the repair was built carries none, and nothing about the timeline says so —
+    the export is where that is discovered, which is the most expensive place to find it.
+
+    Returns:
+        How many clips carry it, and the names of those that do not.
+
+    """
+    missing: list[str] = []
+    carried = 0
+    for item in _video_items(timeline):
+        if carries_fill(item, mask_png):
+            carried += 1
+        else:
+            missing.append(str(item.GetName()))
+    return carried, missing
+
+
 def apply_to_timeline(timeline: Any, mask_png: Path) -> int:  # ruff: ignore[any-type]
     """Build the fill into every clip on the timeline's first video track.
 
