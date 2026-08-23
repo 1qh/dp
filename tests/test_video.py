@@ -7,7 +7,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
+from dp import editor
 from dp.video import (
     Shape,
     _carry_command,
@@ -184,3 +186,36 @@ def test_geometry_reads_a_clip_that_names_no_camera(tmp_path: Path) -> None:
     shape = geometry(clip)
     assert (shape.width, shape.height) == (64, 36)
     assert not shape.camera
+
+
+def test_the_mask_image_matches_the_stored_mask(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Draw exactly the addresses the stored mask holds.
+
+    The editor's file loader is what carries the EXACT mask in, so a drifted image is a repair aimed
+    at addresses the map does not hold.
+    """
+    monkeypatch.setenv("DP_MAP_DIR", str(tmp_path))
+    mask = np.zeros((40, 60), dtype=bool)
+    mask[7, 9] = True
+    mask[20, 30] = True
+    np.savez_compressed(tmp_path / "CAM 60x40.video.npz", mask=mask)
+    path = editor.mask_image("CAM 60x40")
+    drawn = np.array(Image.open(path).convert("L")) > 0
+    assert drawn.shape == mask.shape
+    assert np.array_equal(drawn, mask)
+
+
+def test_the_mask_image_is_rewritten_when_the_map_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cached image from an older map repairs the addresses that map held, silently."""
+    monkeypatch.setenv("DP_MAP_DIR", str(tmp_path))
+    first = np.zeros((40, 60), dtype=bool)
+    first[7, 9] = True
+    np.savez_compressed(tmp_path / "CAM 60x40.video.npz", mask=first)
+    path = editor.mask_image("CAM 60x40")
+    assert int((np.array(Image.open(path).convert("L")) > 0).sum()) == 1
+
+    grown = first.copy()
+    grown[20, 30] = True
+    np.savez_compressed(tmp_path / "CAM 60x40.video.npz", mask=grown)
+    again = editor.mask_image("CAM 60x40")
+    assert int((np.array(Image.open(again).convert("L")) > 0).sum()) == 2

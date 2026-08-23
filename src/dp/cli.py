@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import rawpy
 
-from . import artifacts, mapping, maps, render, repair, video
+from . import artifacts, editor, mapping, maps, render, repair, video
 from .shoot import convert, repair_folder
 
 CROP = (12, 12)
@@ -300,6 +300,61 @@ def video_points(args: argparse.Namespace) -> int:
     return 0
 
 
+def _timeline_mode(timeline: object) -> str:
+    """Read the one readout mode the timeline's own clips are in.
+
+    Returns:
+        The mode every clip on the timeline shares.
+
+    Raises:
+        RuntimeError: when no clip can be read, or the timeline mixes modes, since one mask
+            describes one readout and serving it to another is the repair this tool refuses.
+
+    """
+    clips = [path for path in editor.clip_paths(timeline) if path.is_file()]
+    if not clips:
+        msg = "the timeline names no readable clip, so state the mode with --mode"
+        raise RuntimeError(msg)
+    modes = {video.identify(clip).name for clip in clips}
+    if len(modes) != 1:
+        named = ", ".join(sorted(modes))
+        msg = f"the timeline mixes readout modes ({named}), so repair one mode at a time"
+        raise RuntimeError(msg)
+    return modes.pop()
+
+
+def editor_fix(args: argparse.Namespace) -> int:
+    """Build the repair into every clip on the editor's open timeline.
+
+    This is the routine path for video: the clips stay where the camera left them and nothing is
+    converted. The mode is read from the clips themselves, so the operator names nothing.
+
+    Returns:
+        The process status.
+
+    """
+    try:
+        handle = editor.connect()
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    project = handle.GetProjectManager().GetCurrentProject()
+    timeline = None if project is None else project.GetCurrentTimeline()
+    if timeline is None:
+        sys.stderr.write("no timeline is open, so there is nothing to repair\n")
+        return 1
+
+    try:
+        mode = args.mode or _timeline_mode(timeline)
+        mask_png = editor.mask_image(mode)
+        built = editor.apply_to_timeline(timeline, mask_png)
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    sys.stdout.write(f"ok {built} clips carry the fill for {mode} on timeline {timeline.GetName()}\n")
+    return 0
+
+
 def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register the verbs that read and repair recorded clips.
 
@@ -330,6 +385,10 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
     p_vpoints.add_argument("-o", "--out", type=Path, required=True)
     p_vpoints.add_argument("-r", "--radius", type=int, default=POINT_RADIUS)
     p_vpoints.set_defaults(handler=video_points)
+
+    p_editor = sub.add_parser("editor", help="build the repair into the clips on the open timeline")
+    p_editor.add_argument("--mode", help="the readout mode to repair, when the clips do not name one")
+    p_editor.set_defaults(handler=editor_fix)
 
 
 def main(argv: list[str] | None = None) -> int:
