@@ -18,6 +18,7 @@ source = { editable = "." }
 dependencies = [
     { name = "imagecodecs" },
     { name = "numpy" },
+    { name = "pillow" },
     { name = "rawpy" },
     { name = "scipy" },
     { name = "tifffile" },
@@ -25,7 +26,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "pillow" },
     { name = "pytest" },
 ]
 
@@ -33,16 +33,14 @@ dev = [
 requires-dist = [
     { name = "imagecodecs", specifier = ">=2026.6.26" },
     { name = "numpy", specifier = ">=2.5.1" },
+    { name = "pillow", specifier = ">=12.3.0" },
     { name = "rawpy", specifier = ">=0.27.0" },
     { name = "scipy", specifier = ">=1.18.0" },
     { name = "tifffile", specifier = ">=2026.7.31" },
 ]
 
 [package.metadata.requires-dev]
-dev = [
-    { name = "pillow", specifier = ">=12.3.0" },
-    { name = "pytest", specifier = ">=9.1.1" },
-]
+dev = [{ name = "pytest", specifier = ">=9.1.1" }]
 
 [[package]]
 name = "imagecodecs"

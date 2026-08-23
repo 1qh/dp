@@ -5,6 +5,7 @@ import struct
 from typing import TYPE_CHECKING
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -13,6 +14,15 @@ FIX_BAD_PIXELS_LIST = 5
 DNG_VERSION = 0x01030000
 OPCODE_FLAGS = 0
 BAYER_OFFSET = 4
+OVERLAY_BACKGROUND = (18, 18, 22)
+OVERLAY_GRID = (38, 38, 46)
+OVERLAY_SITE = (255, 255, 255)
+OVERLAY_RING = (255, 60, 60)
+OVERLAY_LABEL = (255, 150, 150)
+OVERLAY_RING_RADIUS = 40
+OVERLAY_RING_WIDTH = 5
+OVERLAY_GRID_STEP = 500
+OVERLAY_CLUSTER_RADIUS = 60
 
 
 def rendered_frame(mask: np.ndarray, crop: tuple[int, int]) -> np.ndarray:
@@ -143,3 +153,64 @@ def decode_opcode_list(blob: bytes) -> dict[str, object]:
         "points": coords,
         "trailing_bytes": len(blob) - (20 + length),
     }
+
+
+def cluster_sites(points: list[tuple[int, int]], radius: int) -> list[list[tuple[int, int]]]:
+    """Collapse addresses that would share a ring into one marker.
+
+    A trail of adjacent sites drawn as one ring each is an illegible blob, and the reviewer ends up
+    counting markers rather than defects.
+
+    Returns:
+        The addresses grouped by proximity, each group in the order it was met.
+
+    """
+    groups: list[list[tuple[int, int]]] = []
+    for y, x in sorted(points):
+        for group in groups:
+            if abs(group[0][0] - y) <= radius and abs(group[0][1] - x) <= radius:
+                group.append((y, x))
+                break
+        else:
+            groups.append([(y, x)])
+    return groups
+
+
+def write_overlay(rendered: np.ndarray, path: Path) -> int:
+    """Draw the map as something a person can read, at the photograph's own dimensions.
+
+    The exact mask is the machine's artifact: one lit pixel per address, which renders as a black
+    rectangle at every zoom a person browses at. This is its companion — the same geometry, with
+    every cluster ringed and labelled so it survives being looked at.
+
+    Returns:
+        The number of markers drawn.
+
+    """
+    height, width = rendered.shape
+    ys, xs = np.nonzero(rendered)
+    points = list(zip(ys.tolist(), xs.tolist(), strict=True))
+    canvas = Image.new("RGB", (width, height), OVERLAY_BACKGROUND)
+    draw = ImageDraw.Draw(canvas)
+    for x in range(0, width, OVERLAY_GRID_STEP):
+        draw.line([(x, 0), (x, height)], fill=OVERLAY_GRID, width=1)
+    for y in range(0, height, OVERLAY_GRID_STEP):
+        draw.line([(0, y), (width, y)], fill=OVERLAY_GRID, width=1)
+
+    groups = cluster_sites(points, OVERLAY_CLUSTER_RADIUS)
+    for index, group in enumerate(groups, start=1):
+        cy = int(np.mean([p[0] for p in group]))
+        cx = int(np.mean([p[1] for p in group]))
+        box = [
+            cx - OVERLAY_RING_RADIUS,
+            cy - OVERLAY_RING_RADIUS,
+            cx + OVERLAY_RING_RADIUS,
+            cy + OVERLAY_RING_RADIUS,
+        ]
+        draw.ellipse(box, outline=OVERLAY_RING, width=OVERLAY_RING_WIDTH)
+        caption = f"{index}  x{cx} y{cy}  n={len(group)}"
+        draw.text((cx + OVERLAY_RING_RADIUS + 8, cy - OVERLAY_RING_RADIUS - 4), caption, fill=OVERLAY_LABEL)
+    for y, x in points:
+        canvas.putpixel((x, y), OVERLAY_SITE)
+    canvas.save(path)
+    return len(groups)

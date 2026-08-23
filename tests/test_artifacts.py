@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from dp import cli
 from dp.artifacts import (
@@ -18,6 +19,7 @@ from dp.artifacts import (
     rendered_frame,
     write_badpixels,
     write_mask,
+    write_overlay,
 )
 
 if TYPE_CHECKING:
@@ -169,3 +171,30 @@ def test_emit_writes_its_mask_in_the_rendered_frame(tmp_path: Path, monkeypatch:
     assert cli.emit(args) == 0
     header = (out / "mask.pgm").read_bytes().split(b"\n")[1]
     assert header == b"6000 4000", f"emit wrote {header!r}, so the mask is not in the rendered frame"
+
+
+def test_the_overlay_collapses_a_trail_into_one_marker(tmp_path: Path) -> None:
+    """Fifty adjacent sites drawn as fifty rings is one illegible blob the reviewer counts wrongly."""
+    rendered = np.zeros((400, 600), dtype=bool)
+    for step in range(50):
+        rendered[200, 100 + step] = True
+    rendered[50, 500] = True
+    markers = write_overlay(rendered, tmp_path / "view.png")
+    assert markers == 2, f"a trail and a lone site are two markers, not {markers}"
+
+
+def test_the_overlay_is_drawn_at_the_frame_it_was_given(tmp_path: Path) -> None:
+    """The reviewer lays it over the photograph, so a different size makes it useless."""
+    rendered = np.zeros((400, 600), dtype=bool)
+    rendered[7, 9] = True
+    path = tmp_path / "view.png"
+    write_overlay(rendered, path)
+    assert Image.open(path).size == (600, 400)
+
+
+def test_the_overlay_marks_every_site_it_was_given(tmp_path: Path) -> None:
+    """A marker count that ignores sites is the understatement this artifact exists to prevent."""
+    rendered = np.zeros((400, 600), dtype=bool)
+    for index in range(7):
+        rendered[40 * index + 20, 80 * index + 30] = True
+    assert write_overlay(rendered, tmp_path / "view.png") == 7

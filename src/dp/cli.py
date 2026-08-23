@@ -120,6 +120,7 @@ def emit(args: argparse.Namespace) -> int:
 
     rendered = artifacts.rendered_frame(mask, CROP)
     artifacts.write_mask(rendered, args.outdir / "mask.pgm")
+    markers = artifacts.write_overlay(rendered, args.outdir / "mask_view.png")
     name = artifacts.badpixels_filename(args.make, args.model)
     count = artifacts.write_badpixels(mask, args.outdir / name)
     blob = artifacts.opcode_list(mask, phase)
@@ -129,7 +130,7 @@ def emit(args: argparse.Namespace) -> int:
     if decoded["bad_point_count"] != count or decoded["trailing_bytes"] != 0:
         sys.stderr.write("opcode failed its own round trip\n")
         return 1
-    sys.stdout.write(f"ok {count} sites, BayerPhase {phase} -> {args.outdir}\n")
+    sys.stdout.write(f"ok {count} sites in {markers} markers, BayerPhase {phase} -> {args.outdir}\n")
     return 0
 
 
