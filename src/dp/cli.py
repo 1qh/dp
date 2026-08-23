@@ -457,6 +457,22 @@ def _report_coverage(timeline: Any, mask_png: Path, mode: str) -> int:  # ruff: 
     return 0
 
 
+def _install_menu() -> int:
+    """Put the one-click entry in the editor's own Scripts menu.
+
+    Returns:
+        The process status.
+
+    """
+    try:
+        written = editor.install_menu(sys.argv[0])
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    sys.stdout.write(f"ok the editor offers this under Workspace > Scripts -> {written.stem}\n")
+    return 0
+
+
 def editor_fix(args: argparse.Namespace) -> int:
     """Build the repair into every clip on the editor's open timeline.
 
@@ -467,6 +483,8 @@ def editor_fix(args: argparse.Namespace) -> int:
         The process status.
 
     """
+    if args.install_menu:
+        return _install_menu()
     try:
         handle = editor.connect()
     except RuntimeError as exc:
@@ -524,6 +542,11 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
 
     p_editor = sub.add_parser("editor", help="build the repair into the clips on the open timeline")
     p_editor.add_argument("--mode", help="the readout mode to repair, when the clips do not name one")
+    p_editor.add_argument(
+        "--install-menu",
+        action="store_true",
+        help="add a one-click entry to the editor's own Scripts menu, and change no timeline",
+    )
     p_editor.add_argument(
         "--check",
         action="store_true",

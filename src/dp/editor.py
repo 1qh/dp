@@ -36,6 +36,74 @@ REACH = 20
 STEPS = 10
 STEP = 3.0
 CHANNELS = (("Red", "r"), ("Green", "g"), ("Blue", "b"))
+MENU_NAME = "Repair sensor damage.py"
+
+
+MENU_SCRIPT = """\"\"\"Build this camera's sensor repair into every clip on the current timeline.
+
+Dropped in the editor's own Utility scripts folder, so it appears under Workspace > Scripts and the
+whole routine is one click from inside the edit. It shells out to the installed `dp`, because that is
+the one place the repair is defined; this file only reports what it said.
+\"\"\"
+
+import shutil
+import subprocess
+
+DP = shutil.which("dp") or "{binary}"
+
+
+def _say(title, message):
+    try:
+        ui = fu.UIManager                                      # noqa: F821
+        disp = bmd.UIDispatcher(ui)                            # noqa: F821
+        win = disp.AddWindow(
+            {{"WindowTitle": title, "ID": "dpmsg", "Geometry": [700, 400, 560, 180]}},
+            [ui.VGroup([ui.Label({{"ID": "L", "Text": message, "WordWrap": True}}),
+                        ui.Button({{"ID": "OK", "Text": "OK"}})])],
+        )
+        win.On.dpmsg.Close = lambda ev: disp.ExitLoop()
+        win.On.OK.Clicked = lambda ev: disp.ExitLoop()
+        win.Show(); disp.RunLoop(); win.Hide()
+    except Exception:
+        print(title + ": " + message)
+
+
+done = subprocess.run([DP, "editor"], capture_output=True, text=True, check=False)
+out = (done.stdout or "").strip() or (done.stderr or "").strip()
+_say("Sensor repair" if done.returncode == 0 else "Sensor repair FAILED", out or "no output")
+"""
+
+
+def menu_target() -> Path:
+    """Where the editor looks for the scripts it offers under its own menu.
+
+    Returns:
+        The Utility scripts folder, whether or not it exists yet.
+
+    """
+    return Path.home() / "Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility" / MENU_NAME
+
+
+def install_menu(binary: str) -> Path:
+    """Write the one-click entry into the editor's own Scripts menu.
+
+    The routine is a click from inside the edit rather than a command in another application, which
+    is the whole difference between a repair that happens and one that is remembered.
+
+    Returns:
+        The path written.
+
+    Raises:
+        RuntimeError: when the editor's scripts folder is absent, since the editor is then not
+            installed where this expects it and a file written elsewhere would never appear.
+
+    """
+    target = menu_target()
+    if not target.parent.is_dir():
+        msg = f"no scripts folder at {target.parent}, so the editor would never show the entry"
+        raise RuntimeError(msg)
+    target.write_text(MENU_SCRIPT.format(binary=binary))
+    return target
 
 
 def mask_image(mode: str) -> Path:

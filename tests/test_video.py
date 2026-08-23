@@ -502,3 +502,25 @@ def test_a_clip_added_after_the_repair_is_named_rather_than_exported_damaged() -
     assert editor.carries_fill(ours, mask)
     assert not editor.carries_fill(bare, mask)
     assert not editor.carries_fill(foreign, mask), "another composition is not this repair"
+
+
+def test_the_menu_entry_is_refused_where_the_editor_is_not_installed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file written where the editor never looks would never appear, and the run would say ok."""
+    monkeypatch.setattr(editor, "menu_target", lambda: tmp_path / "absent" / editor.MENU_NAME)
+    with pytest.raises(RuntimeError, match="no scripts folder"):
+        editor.install_menu("/usr/local/bin/dp")
+
+
+def test_the_menu_entry_calls_the_installed_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The repair is defined in one place, so the entry must invoke it rather than restate it."""
+    folder = tmp_path / "Utility"
+    folder.mkdir()
+    monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
+    written = editor.install_menu("/opt/somewhere/dp")
+    body = written.read_text()
+    assert '"/opt/somewhere/dp"' in body, "the fallback path names the binary that was installed"
+    assert '[DP, "editor"]' in body, "the entry runs the editor verb rather than reimplementing it"
+    compile(body, str(written), "exec")
