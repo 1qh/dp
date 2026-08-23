@@ -237,4 +237,47 @@ def test_a_lost_gyro_track_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path:
         lambda *_a, **_k: subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
     )
     with pytest.raises(RuntimeError, match="metadata track did not survive"):
-        video._confirm(out, "arib-std-b67", "CAM", "the-source-digest")
+        video._confirm(out, "arib-std-b67", "CAM", "the-source-digest", None)
+
+
+def test_a_lost_vendor_metadata_box_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A stabiliser reads the camera's own box to learn the sensor's axes before it parses any gyro.
+
+    Measured against a real stabiliser: a file keeping the gyro track byte-identical and losing this
+    box yields zero IMU samples, so the track is present and nothing will ever touch it.
+    """
+    out = tmp_path / "repaired.mp4"
+    out.write_bytes(b"not a real clip")
+    monkeypatch.setattr(video, "_probe", lambda *_: ["arib-std-b67"])
+    monkeypatch.setattr(video, "identify", lambda _: Shape(width=3840, height=2160, rate="24", camera="CAM"))
+    monkeypatch.setattr(video, "metadata_digest", lambda _: "same")
+    monkeypatch.setattr(video, "vendor_block", lambda _: None)
+    monkeypatch.setattr(
+        video.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="metadata box is absent"):
+        video._confirm(out, "arib-std-b67", "CAM", "same", b"the-source-box")
+
+
+def test_the_vendor_box_is_read_out_of_a_real_container(tmp_path: Path) -> None:
+    """The box is found by walking the file's own top level, so a wrong walk reads nothing at all."""
+
+    def box(kind: bytes, body: bytes) -> bytes:
+        return (len(body) + 8).to_bytes(4, "big") + kind + body
+
+    ftyp = box(b"ftyp", b"isom\x00\x00\x00\x00isom")
+    meta = box(b"meta", b"SONY-XML-BLOCK")
+    mdat = box(b"mdat", b"\x00" * 64)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(ftyp + mdat + meta)
+    assert video.vendor_block(clip) == meta
+
+
+def test_a_file_carrying_no_vendor_box_reads_as_none(tmp_path: Path) -> None:
+    """A camera that writes no such box must not be reported as one whose box went missing."""
+    body = b"isom\x00\x00\x00\x00isom"
+    clip = tmp_path / "plain.mp4"
+    clip.write_bytes((len(body) + 8).to_bytes(4, "big") + b"ftyp" + body)
+    assert video.vendor_block(clip) is None

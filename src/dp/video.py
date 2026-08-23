@@ -35,6 +35,8 @@ CHANNELS = 3
 MOTION_FLOOR = 8.0
 MOTION_SAMPLES = 25
 METADATA_TAG = "rtmd"
+VENDOR_BOX = b"meta"
+BOX_HEADER = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,7 +445,7 @@ def metadata_digest(clip: Path) -> str | None:
     return hashlib.sha256(done.stdout).hexdigest()
 
 
-def _confirm(out: Path, transfer: str, camera: str, gyro: str | None) -> None:
+def _confirm(out: Path, transfer: str, camera: str, gyro: str | None, vendor: bytes | None) -> None:
     """Decode a frame of the finished file and check it kept the source's transfer, camera and gyro.
 
     Listing the streams is not enough: a corrupted sequence header still enumerates correctly and
@@ -474,6 +476,9 @@ def _confirm(out: Path, transfer: str, camera: str, gyro: str | None) -> None:
         raise RuntimeError(msg)
     if gyro is not None and metadata_digest(out) != gyro:
         msg = f"{out.name}: the camera's metadata track did not survive, so a stabiliser has nothing to read"
+        raise RuntimeError(msg)
+    if vendor is not None and vendor_block(out) != vendor:
+        msg = f"{out.name}: the camera's own metadata box is absent, so a stabiliser parses no gyro from it"
         raise RuntimeError(msg)
 
 
@@ -555,6 +560,7 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossle
 
     """
     gyro = metadata_digest(clip)
+    vendor = vendor_block(clip)
     chroma = chroma_of(mask)
     planes = Planes(mask=mask, chroma=chroma, luma_fills=solver_for(mask), chroma_fills=solver_for(chroma))
     picture = out.with_suffix(".picture.mov")
@@ -586,5 +592,55 @@ def repair_clip(clip: Path, mask: np.ndarray, shape: Shape, out: Path, *, lossle
         writer.close()
     _carry(clip, picture, out)
     _stamp(shape, out)
-    _confirm(out, _probe(clip, "stream=color_transfer")[0], shape.camera, gyro)
+    _carry_vendor(clip, out)
+    _confirm(out, _probe(clip, "stream=color_transfer")[0], shape.camera, gyro, vendor)
     return written
+
+
+def vendor_block(clip: Path) -> bytes | None:
+    """Read the camera's own top-level metadata box, the one that names the body.
+
+    Sony writes a `meta` box at the top level of the file carrying an XML block that identifies the
+    camera. A stabiliser reads THAT to decide the sensor's axes before it will parse the gyro track
+    at all, so a file that keeps the track and loses this box carries gyro data nothing will touch.
+
+    Returns:
+        The box including its header, or None when the file carries no such box.
+
+    """
+    with clip.open("rb") as handle:
+        offset = 0
+        while True:
+            handle.seek(offset)
+            header = handle.read(BOX_HEADER)
+            if len(header) < BOX_HEADER:
+                return None
+            size = int.from_bytes(header[:4], "big")
+            kind = header[4:8]
+            if size == 1:
+                size = int.from_bytes(handle.read(8), "big")
+            elif size == 0:
+                size = clip.stat().st_size - offset
+            if size < BOX_HEADER:
+                return None
+            if kind == VENDOR_BOX:
+                handle.seek(offset)
+                return handle.read(size)
+            offset += size
+
+
+def _carry_vendor(clip: Path, out: Path) -> None:
+    """Append the camera's top-level metadata box when the muxer dropped it.
+
+    Raises:
+        RuntimeError: when the source carries the box and it cannot be written to the output.
+
+    """
+    block = vendor_block(clip)
+    if block is None or vendor_block(out) == block:
+        return
+    with out.open("ab") as handle:
+        handle.write(block)
+    if vendor_block(out) != block:
+        msg = f"{out.name}: the camera's own metadata box did not survive, so a stabiliser reads no gyro"
+        raise RuntimeError(msg)
