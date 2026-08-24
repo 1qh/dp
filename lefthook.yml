@@ -1,8 +1,17 @@
 # The gate and the controls, wired to the commits. A claim in the detection ADR without a control
 # that fails when it is broken is unproven, so the controls run on every push rather than on demand.
+# The gate itself runs here because a gate nothing invokes is one that reports on whatever the last
+# person remembered to type. It is the READ-ONLY command in both hooks: the fixing one rewrites the
+# worktree AFTER the index was built, so the commit captures the unfixed file while the hook reports
+# a pass, and the violation lands under a green run. Fix first, then stage, then commit. The
+# repository is named by absolute path, since a gate handed a relative one reads whichever tree the
+# shell happens to stand in.
 pre-commit:
   parallel: false
   commands:
+    gate:
+      skip_empty: false
+      run: uv tool run --from lintmax-py lintmax-py check "$(git rev-parse --show-toplevel)"
     tests:
       skip_empty: false
       run: uv run pytest -q
@@ -10,9 +19,12 @@ pre-commit:
 pre-push:
   parallel: false
   commands:
+    gate:
+      skip_empty: false
+      run: uv tool run --from lintmax-py lintmax-py check "$(git rev-parse --show-toplevel)"
     tests:
       skip_empty: false
       run: uv run pytest -q
     mutation-controls:
       skip_empty: false
-      run: python3 ../dp-spike/mutation_controls.py
+      run: python3 "$(git rev-parse --show-toplevel)/../dp-spike/mutation_controls.py"
