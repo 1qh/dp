@@ -625,6 +625,6 @@ def test_the_loader_prompt_is_dismissed_where_it_is_created() -> None:
     """
     source = Path(editor.__file__).read_text(encoding="utf-8")
     created = source.index('comp.AddTool("Loader")')
-    dismissed = source.index("dismiss_file_dialog()", created)
+    dismissed = source.index("dismiss_file_dialog(handle)", created)
     used = source.index("mask.Clip[1]", created)
     assert created < dismissed < used, "the prompt is dismissed before the loader is addressed"

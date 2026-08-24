@@ -21,6 +21,7 @@ from __future__ import annotations
 import importlib
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the editor's own prompt is dismissed through the platform
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +38,12 @@ REACH = 20
 STEPS = 10
 STEP = 3.0
 CHANNELS = (("Red", "r"), ("Green", "g"), ("Blue", "b"))
+DIALOG_SETTLE = 0.5
+DIALOG_TRIES = 8
+NODE_PREFIX = "dpRepair"
+MASK_PLACEHOLDER = "__DP_MASK__"
+LUT_SUFFIX_MARKER = "CustomTool"
+TEMPLATE = Path(__file__).with_name("repair.comp")
 MENU_NAME = "Repair sensor damage.py"
 RENDER_MENU_NAME = "Repair and render.py"
 
@@ -86,7 +93,6 @@ forgetting unrepresentable: the render is the repair.
 import shutil
 import subprocess
 import sys
-import time
 
 sys.path.insert(0, "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules")
 import DaVinciResolveScript as bmd  # noqa: E402
@@ -124,6 +130,7 @@ if not jobs:
     raise SystemExit(0)
 project.StartRendering([job["JobId"] for job in jobs])
 time.sleep(3)
+
 started = project.IsRenderingInProgress() or any(
     project.GetRenderJobStatus(job["JobId"]).get("JobStatus") != "Ready" for job in jobs
 )
@@ -134,7 +141,16 @@ if not started:
         "anywhere in the application. Close any open dialog and start the render yourself.",
     )
     raise SystemExit(1)
-_say("Repaired and rendering", out + "\\n\\nStarted " + str(len(jobs)) + " render job(s).")
+deadline = time.time() + 6 * 60 * 60
+while project.IsRenderingInProgress() and time.time() < deadline:
+    time.sleep(5)
+# The repair costs about a fifth of real time on playback, so it comes straight back off once the
+# file is written: the export carries it and the edit does not.
+back = subprocess.run([DP, "editor", "--strip"], capture_output=True, text=True, check=False)
+_say(
+    "Rendered, and the repair is back off",
+    out + "\\n\\nRendered " + str(len(jobs)) + " job(s). " + (back.stdout or back.stderr or "").strip(),
+)
 """
 
 
@@ -234,22 +250,131 @@ def _tools(comp: Any, kind: str) -> Iterator[Any]:  # ruff: ignore[any-type]
             yield tool
 
 
-def dismiss_file_dialog() -> None:
+def dismiss_file_dialog(handle: Any = None, tries: int = DIALOG_TRIES) -> bool:  # ruff: ignore[any-type]
     """Close the file browser the editor opens whenever a file-reading node is created.
 
     Adding a loader makes the editor prompt for a clip, and that prompt is MODAL: it blocks every
-    scripting WRITE while reads keep answering, so the repair appears to work and the render that
-    follows is silently refused. The operator also meets a file browser they never asked for. There
-    is no way to create the node without the prompt, so it is dismissed the way a person would.
+    scripting WRITE while reads keep answering, so the repair reports success, the next clip cannot
+    be given a composition at all, and a render started afterwards is silently declined. The prompt
+    exposes no buttons to the platform's accessibility layer, so it can only be dismissed by key, and
+    it does not appear the instant the node is created.
+
+    A fixed wait is therefore a guess: it either fires before the prompt exists or after a second one
+    has stacked behind the first, and stacked prompts are what make a multi-clip repair fail halfway.
+    The editor's own page is the outcome to wait on — it reads None while a prompt stands and names a
+    page once none do — so the keystroke is repeated until the editor answers again.
+
+    Returns:
+        True when the editor is answering again, or when no handle was given to ask.
+
     """
-    subprocess.run(
-        ["/usr/bin/osascript", "-e", 'tell application "System Events" to tell process "Resolve" to key code 53'],
-        check=False,
-        capture_output=True,
-    )
+    for _ in range(tries):
+        time.sleep(DIALOG_SETTLE)
+        subprocess.run(
+            ["/usr/bin/osascript", "-e", 'tell application "System Events" to key code 53'],
+            check=False,
+            capture_output=True,
+        )
+        if handle is None:
+            return True
+        time.sleep(DIALOG_SETTLE)
+        if handle.GetCurrentPage() is not None:
+            return True
+    return False
 
 
-def build(comp: Any, mask_png: Path) -> Any:  # ruff: ignore[any-type]
+def _name(tool: Any, label: str) -> Any:  # ruff: ignore[any-type]
+    """Mark a node as this tool's own, so it can be found and removed again.
+
+    Returns:
+        The node, so a caller can keep building from it.
+
+    """
+    tool.SetAttrs({"TOOLS_Name": f"{NODE_PREFIX}{label}"})
+    return tool
+
+
+def _ours(tool: Any) -> bool:  # ruff: ignore[any-type]
+    """Say whether a node was built by this tool rather than by the operator.
+
+    Returns:
+        True when the node carries this tool's own name prefix.
+
+    """
+    return str(tool.GetAttrs("TOOLS_Name")).startswith(NODE_PREFIX)
+
+
+def strip(comp: Any) -> int:  # ruff: ignore[any-type]
+    """Remove this tool's own nodes and rejoin what they sat between.
+
+    Only nodes this tool named are removed, because a composition is the operator's workspace: a
+    title, a paint fix, a whole graph may already live there, and wiping it to install a repair
+    would destroy work that has nothing to do with the sensor. The output is reconnected to whatever
+    fed the fill, so a stripped composition renders exactly as it did before the repair was built.
+
+    Returns:
+        How many nodes were removed.
+
+    """
+    tools = comp.GetToolList()
+    mine = [tool for tool in tools.values() if _ours(tool)]
+    if not mine:
+        return 0
+    sink = next(_tools(comp, "MediaOut"), None)
+    upstream = None
+    for tool in mine:
+        for index in (1, 2, 3):
+            link = tool.FindMainInput(index)
+            fed = link.GetConnectedOutput() if link is not None else None
+            feeder = fed.GetTool() if fed is not None else None
+            if feeder is not None and not _ours(feeder):
+                upstream = feeder
+    for tool in mine:
+        tool.Delete()
+    if sink is not None and upstream is not None:
+        sink.ConnectInput("Input", upstream)
+    return len(mine)
+
+
+def comp_file(mask_png: Path) -> Path:
+    """Write the repair as a composition FILE naming this mode's mask.
+
+    The graph is shipped as a template rather than built node by node, because creating a
+    file-reading node makes the editor open a modal prompt that no key and no accessibility action
+    can close — MEASURED, two such prompts survived every escape, and while one stands the editor
+    refuses to give the NEXT clip a composition at all, so a multi-clip repair dies halfway. Importing
+    a composition creates the same graph and opens nothing.
+
+    Returns:
+        The path to a composition file for this mask.
+
+    """
+    target = mask_png.with_suffix(".comp")
+    body = TEMPLATE.read_text().replace(MASK_PLACEHOLDER, str(mask_png))
+    if not target.is_file() or target.read_text() != body:
+        target.write_text(body)
+    return target
+
+
+def operator_nodes(comp: Any) -> list[str]:  # ruff: ignore[any-type]
+    """Name the nodes in a composition that belong to the operator rather than to this tool.
+
+    Returns:
+        The names of any nodes that are neither this tool's nor the editor's own endpoints.
+
+    """
+    found = []
+    for tool in comp.GetToolList().values():
+        kind = str(tool.GetAttrs("TOOLS_RegID"))
+        if "MediaIn" in kind or "MediaOut" in kind or _ours(tool):
+            continue
+        if str(tool.GetAttrs("TOOLS_Name")).startswith(LUT_SUFFIX_MARKER):
+            continue
+        found.append(str(tool.GetAttrs("TOOLS_Name")))
+    return found
+
+
+def build(comp: Any, mask_png: Path, handle: Any = None) -> Any:  # ruff: ignore[any-type]
     """Wire the fill into one clip's composition, replacing whatever this tool built before.
 
     Returns:
@@ -259,22 +384,27 @@ def build(comp: Any, mask_png: Path) -> Any:  # ruff: ignore[any-type]
         RuntimeError: when the composition carries no source or no output to wire between.
 
     """
-    for tool in list(comp.GetToolList().values()):
-        kind = str(tool.GetAttrs("TOOLS_RegID"))
-        if "MediaIn" not in kind and "MediaOut" not in kind:
-            tool.Delete()
-    source = next(_tools(comp, "MediaIn"), None)
+    strip(comp)
     sink = next(_tools(comp, "MediaOut"), None)
-    if source is None or sink is None:
-        msg = "the composition carries no source or no output, so the fill has nothing to sit between"
+    if sink is None:
+        msg = "the composition carries no output, so the fill has nothing to sit before"
+        raise RuntimeError(msg)
+    source = sink.FindMainInput(1).GetConnectedOutput()
+    source = source.GetTool() if source is not None else next(_tools(comp, "MediaIn"), None)
+    if source is None:
+        msg = "the composition carries no source, so the fill has nothing to sit after"
         raise RuntimeError(msg)
 
     mask = comp.AddTool("Loader")
-    dismiss_file_dialog()
+    dismiss_file_dialog(handle)
     mask.Clip[1] = str(mask_png)
+    _name(mask, "Mask")
+
+    made: list[Any] = []
 
     def custom(expression: str, **images: Any) -> Any:  # ruff: ignore[any-type]
         tool = comp.AddTool("Custom")
+        made.append(tool)
         for name, wired in images.items():
             tool.ConnectInput(name, wired)
         for channel, letter in CHANNELS:
@@ -283,6 +413,7 @@ def build(comp: Any, mask_png: Path) -> Any:  # ruff: ignore[any-type]
 
     def blur(src: Any, size: float) -> Any:  # ruff: ignore[any-type]
         tool = comp.AddTool("Blur")
+        made.append(tool)
         tool.ConnectInput("Input", src)
         tool.SetInput("XBlurSize", float(size))
         tool.SetInput("LockXY", 1)
@@ -294,6 +425,8 @@ def build(comp: Any, mask_png: Path) -> Any:  # ruff: ignore[any-type]
     state = custom("@1*(1-@3)+@2*@3", Image1=source, Image2=fill, Image3=mask)
     for _ in range(STEPS):
         state = custom("@1*(1-@3)+@2*@3", Image1=source, Image2=blur(state, STEP), Image3=mask)
+    for index, tool in enumerate(made):
+        _name(tool, f"N{index}")
     sink.ConnectInput("Input", state)
     return state
 
@@ -358,6 +491,27 @@ def coverage(timeline: Any, mask_for: Callable[[Any], Path | None]) -> tuple[int
     return carried, missing
 
 
+def strip_timeline(timeline: Any) -> int:  # ruff: ignore[any-type]
+    """Take this tool's repair off every clip, leaving each composition as the operator left it.
+
+    The repair costs about eighty milliseconds a frame, which is a fifth of real time at 24fps — a
+    price worth paying at export and not while editing. Stripping it after a render gives back a
+    timeline that plays exactly as it did, with the damage visible, which is what the operator asked
+    for: the pixels gone in the file, and nothing between them and their edit.
+
+    Returns:
+        How many nodes were removed across the timeline.
+
+    """
+    removed = 0
+    for item in _video_items(timeline):
+        for index in range(1, int(item.GetFusionCompCount()) + 1):
+            comp = item.GetFusionCompByIndex(index)
+            if comp is not None:
+                removed += strip(comp)
+    return removed
+
+
 def apply_to_timeline(timeline: Any, mask_for: Callable[[Any], Path | None]) -> int:  # ruff: ignore[any-type]
     """Build the fill into every clip on the timeline's first video track.
 
@@ -372,14 +526,21 @@ def apply_to_timeline(timeline: Any, mask_for: Callable[[Any], Path | None]) -> 
 
     """
     built = 0
+    refused: list[str] = []
     for item in _video_items(timeline):
         mask_png = mask_for(item)
         if mask_png is None:
             continue
-        comp = item.GetFusionCompByIndex(1) or item.AddFusionComp()
-        if comp is None:
-            msg = f"{item.GetName()}: the editor gave no composition to build into"
+        comp = item.GetFusionCompByIndex(1)
+        theirs = operator_nodes(comp) if comp is not None else []
+        if theirs:
+            refused.append(f"{item.GetName()} (carries {', '.join(sorted(theirs)[:3])})")
+            continue
+        if item.ImportFusionComp(str(comp_file(mask_png))) is None:
+            msg = f"{item.GetName()}: the editor refused the repair composition"
             raise RuntimeError(msg)
-        build(comp, mask_png)
         built += 1
+    if refused:
+        msg = "left alone rather than written over, because they carry your own compositions: " + "; ".join(refused)
+        raise RuntimeError(msg)
     return built

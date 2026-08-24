@@ -535,6 +535,10 @@ def editor_fix(args: argparse.Namespace) -> int:
         sys.stderr.write("no timeline is open, so there is nothing to repair\n")
         return 1
 
+    if args.strip:
+        removed = editor.strip_timeline(timeline)
+        sys.stdout.write(f"ok the repair is off {timeline.GetName()}, {removed} nodes removed\n")
+        return 0
     masks = _Masks(args.mode)
     missing: list[str] = []
     try:
@@ -585,6 +589,11 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         "--install-menu",
         action="store_true",
         help="add a one-click entry to the editor's own Scripts menu, and change no timeline",
+    )
+    p_editor.add_argument(
+        "--strip",
+        action="store_true",
+        help="take the repair back off, leaving each composition as it was",
     )
     p_editor.add_argument(
         "--check",
