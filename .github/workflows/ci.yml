@@ -1,0 +1,22 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    runs-on: ${{ vars.RUNNER_LABEL }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v5
+      - name: materialize the environment the gate type-checks against
+        run: uv sync --all-groups
+      - name: the gate, read-only, exactly as the push hook runs it
+        run: uv tool run --from lintmax-py lintmax-py check "$GITHUB_WORKSPACE"
+      - name: the controls
+        run: uv run pytest -q
