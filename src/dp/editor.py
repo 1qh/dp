@@ -305,6 +305,41 @@ def _ours(tool: Any) -> bool:  # ruff: ignore[any-type]
     return str(tool.GetAttrs("TOOLS_Name")).startswith(NODE_PREFIX)
 
 
+def claim(comp: Any, mask_png: Path) -> int:  # ruff: ignore[any-type]
+    """Take back the names the editor discarded when it imported the composition.
+
+    An import does NOT keep the names the template carries: the editor assigns its own defaults, so
+    every node arrives as `Blur1` or `CustomTool1` and nothing this tool built can be recognised
+    again. That is silent in the worst direction — the strip then matches nothing, removes nothing
+    and reports success, so the repair never comes back off and costs a fifth of real time on every
+    later playback with nothing saying why. Renaming after the import restores the identity the rest
+    of this module is built on.
+
+    The clip's OWN endpoints keep their names, so the strip has something to rejoin. The mask arrives
+    as a media input like the clip does, and is told apart by the file it names rather than by kind.
+
+    Returns:
+        How many nodes were claimed.
+
+    """
+    taken = 0
+    comp.Lock()
+    try:
+        for tool in comp.GetToolList().values():
+            kind = str(tool.GetAttrs("TOOLS_RegID"))
+            if kind == "MediaOut":
+                continue
+            if kind == "MediaIn" and str(tool.GetInput("ClipName")) != mask_png.name:
+                continue
+            if _ours(tool):
+                continue
+            tool.SetAttrs({"TOOLS_Name": f"{NODE_PREFIX}{taken:03d}"})
+            taken += 1
+    finally:
+        comp.Unlock()
+    return taken
+
+
 def strip(comp: Any) -> int:  # ruff: ignore[any-type]
     """Remove this tool's own nodes and rejoin what they sat between.
 
@@ -452,8 +487,10 @@ def _video_items(timeline: Any) -> list[Any]:  # ruff: ignore[any-type]
 def carries_fill(item: Any, mask_png: Path) -> bool:  # ruff: ignore[any-type]
     """Say whether one clip already carries the fill this tool builds.
 
-    The marker is the loader pointing at the mask, because that is the one node no other composition
-    would have — a clip carrying somebody else's comp is not carrying this repair.
+    The marker is a node naming the MASK FILE, because that is the one thing no other composition
+    would carry — a clip carrying somebody else's comp is not carrying this repair. The import turns
+    the template's loader into a media input bound through the pool, so the file it names is what
+    survives that conversion while the node's own kind does not.
 
     Returns:
         True when the clip's composition loads the given mask.
@@ -464,6 +501,8 @@ def carries_fill(item: Any, mask_png: Path) -> bool:  # ruff: ignore[any-type]
         if comp is None:
             continue
         for tool in comp.GetToolList().values():
+            if str(tool.GetInput("ClipName")) == mask_png.name:
+                return True
             if "Loader" in str(tool.GetAttrs("TOOLS_RegID")) and str(tool.GetInput("Clip")) == str(mask_png):
                 return True
     return False
@@ -492,6 +531,20 @@ def coverage(timeline: Any, mask_for: Callable[[Any], Path | None]) -> tuple[int
     return carried, missing
 
 
+def _mask_named(comp: Any) -> Path | None:  # ruff: ignore[any-type]
+    """Find the mask a composition names, if it names one of this tool's.
+
+    Returns:
+        The mask's path as the composition names it, or None when it names none.
+
+    """
+    for tool in comp.GetToolList().values():
+        named = str(tool.GetInput("ClipName") or "")
+        if named.endswith(".video.png"):
+            return Path(named)
+    return None
+
+
 def strip_timeline(timeline: Any) -> int:  # ruff: ignore[any-type]
     """Take this tool's repair off every clip, leaving each composition as the operator left it.
 
@@ -508,8 +561,12 @@ def strip_timeline(timeline: Any) -> int:  # ruff: ignore[any-type]
     for item in _video_items(timeline):
         for index in range(1, int(item.GetFusionCompCount()) + 1):
             comp = item.GetFusionCompByIndex(index)
-            if comp is not None:
-                removed += strip(comp)
+            if comp is None:
+                continue
+            named = _mask_named(comp)
+            if named is not None:
+                claim(comp, named)
+            removed += strip(comp)
     return removed
 
 
@@ -539,6 +596,12 @@ def apply_to_timeline(timeline: Any, mask_for: Callable[[Any], Path | None]) -> 
             continue
         if item.ImportFusionComp(str(comp_file(mask_png))) is None:
             msg = f"{item.GetName()}: the editor refused the repair composition"
+            raise RuntimeError(msg)
+        landed = item.GetFusionCompByIndex(int(item.GetFusionCompCount()))
+        if landed is None or not claim(landed, mask_png):
+            msg = (
+                f"{item.GetName()}: the repair landed under names this tool cannot find again, so it could never come off"
+            )
             raise RuntimeError(msg)
         built += 1
     if refused:

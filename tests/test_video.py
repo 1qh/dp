@@ -659,3 +659,86 @@ def test_every_module_the_written_entries_use_is_imported(tmp_path: Path, monkey
             used - imported - {"fu", "bmd", "done", "back", "project", "resolve", "job", "win", "ui", "disp", "sys", "e"},
         )
         assert not missing, f"{written.name} uses {missing} and imports none of them"
+
+
+class _NamedTool:
+    """A node whose name the editor may rewrite, as an import does."""
+
+    def __init__(self, reg: str, name: str, clip: str = "") -> None:
+        self._reg = reg
+        self.name = name
+        self._clip = clip
+
+    def GetAttrs(self, which: str) -> str:  # ruff: ignore[invalid-function-name]
+        """Report the registry id or the current name.
+
+        Returns:
+            Whichever attribute was asked for.
+
+        """
+        return self._reg if which == "TOOLS_RegID" else self.name
+
+    def GetInput(self, which: str) -> str:  # ruff: ignore[invalid-function-name]
+        """Report the file this node names.
+
+        Returns:
+            The clip name, or an empty string for any other input.
+
+        """
+        return self._clip if which == "ClipName" else ""
+
+    def SetAttrs(self, attrs: dict[str, str]) -> None:  # ruff: ignore[invalid-function-name]
+        """Rename the node."""
+        self.name = attrs["TOOLS_Name"]
+
+
+class _LockingComp:
+    """A composition that can be locked, as the editor's own is."""
+
+    def __init__(self, tools: list[_NamedTool]) -> None:
+        self._tools = tools
+
+    def GetToolList(self) -> dict[int, _NamedTool]:  # ruff: ignore[invalid-function-name]
+        """Report every node.
+
+        Returns:
+            The nodes by index.
+
+        """
+        return dict(enumerate(self._tools))
+
+    def Lock(self) -> None:  # ruff: ignore[invalid-function-name]
+        """Hold the composition while it is edited."""
+
+    def Unlock(self) -> None:  # ruff: ignore[invalid-function-name]
+        """Release it."""
+
+
+def test_the_imported_repair_is_claimed_back_from_the_names_the_editor_gives_it() -> None:
+    """An import DISCARDS the names the template carries and assigns the editor's own defaults.
+
+    Nothing announces it: the strip then matches nothing, removes nothing and reports success, so the
+    repair never comes off and costs a fifth of real time on every later playback. Worse, the next run
+    reads those unclaimed nodes as the operator's own work and refuses to repair the clip at all.
+
+    The clip's own endpoints must survive so the strip has something to rejoin, and the mask arrives
+    as a media input exactly as the clip does — told apart by the file it names, never by its kind.
+    """
+    mask = Path("/maps/SONY ILCE-7C 3840x2160p24.video.png")
+    clip_in = _NamedTool("MediaIn", "MediaIn1", "test.MP4")
+    mask_in = _NamedTool("MediaIn", "Loader1", mask.name)
+    out = _NamedTool("MediaOut", "MediaOut1")
+    blur = _NamedTool("Blur", "Blur1")
+    custom = _NamedTool("Custom", "CustomTool1")
+    comp = _LockingComp([clip_in, mask_in, out, blur, custom])
+
+    assert editor.operator_nodes(comp) == ["Blur1"], "unclaimed, this tool's own repair reads as the operator's work"
+    taken = editor.claim(comp, mask)
+
+    assert not editor.operator_nodes(comp), "claimed, it is this tool's again and the next run may replace it"
+
+    assert taken == 3, "the mask input and both worker nodes are this tool's own"
+    assert clip_in.name == "MediaIn1", "the clip's own input is not this tool's to rename"
+    assert out.name == "MediaOut1", "the strip rejoins to the output, so it must keep its name"
+    for tool in (mask_in, blur, custom):
+        assert editor._ours(tool), f"{tool.name} is this tool's and must be findable again"
