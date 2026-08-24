@@ -546,6 +546,7 @@ def editor_fix(args: argparse.Namespace) -> int:
             built, missing = editor.coverage(timeline, masks.for_item)
         else:
             built = editor.apply_to_timeline(timeline, masks.for_item)
+            editor.cache_the_fill(project)
     except RuntimeError as exc:
         sys.stderr.write(f"{exc}\n")
         return 1

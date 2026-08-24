@@ -147,12 +147,10 @@ if not started:
 deadline = time.time() + 6 * 60 * 60
 while project.IsRenderingInProgress() and time.time() < deadline:
     time.sleep(5)
-# The repair costs about a fifth of real time on playback, so it comes straight back off once the
-# file is written: the export carries it and the edit does not.
-back = subprocess.run([DP, "editor", "--strip"], capture_output=True, text=True, check=False)
 _say(
-    "Rendered, and the repair is back off",
-    out + "\\n\\nRendered " + str(len(jobs)) + " job(s). " + (back.stdout or back.stderr or "").strip(),
+    "Rendered, and the repair stays on",
+    out + "\\n\\nRendered " + str(len(jobs)) + " job(s). The repair stays on every clip and the editor caches "
+    "it, so any render you start from now on carries it — this entry is for the times you have added a clip since.",
 )
 """
 
@@ -679,6 +677,35 @@ def _mask_named(comp: Any) -> Path | None:  # ruff: ignore[any-type]
         if named.endswith(".video.png"):
             return Path(named)
     return None
+
+
+CACHE_SETTINGS = (("perfRenderCacheMode", "smart"), ("perfAutoRenderCacheFuEffect", "1"))
+
+
+def cache_the_fill(project: Any) -> list[str]:  # ruff: ignore[any-type]
+    """Have the editor cache the fill, so it can stay on without costing playback.
+
+    The fill is about eighty milliseconds a frame, which is why it used to come back off after every
+    render — and taking it off means only a render that REMEMBERS to put it back carries it, so the
+    ordinary render button ships the damage. The editor's own smart cache removes the trade: it
+    renders a clip carrying a Fusion effect once and plays the cached frames back, so the repair stays
+    on every clip and EVERY render carries it, however the operator starts one.
+
+    Returns:
+        The names of the settings this had to change, empty when the editor was already set that way.
+
+    Raises:
+        RuntimeError: when the editor refuses a setting, since the fill would then cost every playback.
+
+    """
+    changed = []
+    for name, want in CACHE_SETTINGS:
+        if str(project.GetSetting(name)) != want:
+            if not project.SetSetting(name, want):
+                msg = f"the editor refused to set {name}, so the fill would cost playback on every clip"
+                raise RuntimeError(msg)
+            changed.append(name)
+    return changed
 
 
 def strip_timeline(timeline: Any) -> int:  # ruff: ignore[any-type]

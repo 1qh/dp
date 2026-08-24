@@ -870,3 +870,62 @@ def test_stripping_gives_the_operator_their_own_chain_back() -> None:
     assert editor.strip(comp) == 1, "only this tool's own node is removed"
     assert grade.feed is clip, "their node must be rejoined to what fed the fill"
     assert out.feed is grade, "the output must still read their node, not the clip"
+
+
+class _Project:
+    """A project whose settings can be read and written, as the editor's own is."""
+
+    def __init__(self, settings: dict[str, str]) -> None:
+        self.settings = settings
+        self.refuse: str | None = None
+
+    def GetSetting(self, name: str) -> str:  # ruff: ignore[invalid-function-name]
+        """Report one setting.
+
+        Returns:
+            Its value, or an empty string when the project carries none.
+
+        """
+        return self.settings.get(name, "")
+
+    def SetSetting(self, name: str, value: str) -> bool:  # ruff: ignore[invalid-function-name]
+        """Write one setting.
+
+        Returns:
+            Whether the editor accepted it.
+
+        """
+        if name == self.refuse:
+            return False
+        self.settings[name] = value
+        return True
+
+
+def test_the_fill_is_cached_so_it_can_stay_on() -> None:
+    """Taking the fill off after a render is what makes the ORDINARY render button ship the damage.
+
+    The fill costs about eighty milliseconds a frame, which is the only reason to remove it — and the
+    editor's own smart cache renders a clip carrying a Fusion effect once and plays the cached frames
+    back. With that on, the repair stays on every clip and every render carries it, however the
+    operator starts one, so nothing has to be remembered.
+    """
+    project = _Project({"perfRenderCacheMode": "none", "perfAutoRenderCacheFuEffect": "0"})
+    changed = editor.cache_the_fill(project)
+
+    assert project.GetSetting("perfRenderCacheMode") == "smart", "an uncached fill costs every playback"
+    assert project.GetSetting("perfAutoRenderCacheFuEffect") == "1", "the fill IS a Fusion effect, so it must be cached"
+    assert sorted(changed) == ["perfAutoRenderCacheFuEffect", "perfRenderCacheMode"]
+
+    assert not editor.cache_the_fill(project), "an editor already set that way is left alone"
+
+
+def test_a_refused_cache_setting_is_named_rather_than_passed_over() -> None:
+    """Leaving the fill on WITHOUT the cache costs a fifth of real time on every playback.
+
+    That is the trade the cache exists to remove, so an editor that will not take the setting is a
+    finding rather than something to carry on past.
+    """
+    project = _Project({})
+    project.refuse = "perfRenderCacheMode"
+    with pytest.raises(RuntimeError, match="perfRenderCacheMode"):
+        editor.cache_the_fill(project)
