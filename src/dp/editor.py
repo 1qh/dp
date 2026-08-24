@@ -19,6 +19,7 @@ reason the still path solves Laplace rather than averaging.
 from __future__ import annotations
 
 import importlib
+import re
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the editor's own prompt is dismissed through the platform
 import sys
 import time
@@ -305,6 +306,120 @@ def _ours(tool: Any) -> bool:  # ruff: ignore[any-type]
     return str(tool.GetAttrs("TOOLS_Name")).startswith(NODE_PREFIX)
 
 
+def _tool_blocks(text: str) -> list[tuple[str, str]]:
+    """Split a composition file's tool table into one entry per node.
+
+    Returns:
+        Each node's name beside the whole text of its block.
+
+    """
+    blocks: list[tuple[str, str]] = []
+    lines = text.split("\n")
+    start, name, depth = None, "", 0
+    for i, line in enumerate(lines):
+        head = re.match(r"^\t\t([A-Za-z0-9_]+) = [A-Z][A-Za-z]* \{", line)
+        if head is not None and start is None:
+            start, name, depth = i, head.group(1), 0
+        if start is not None:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0:
+                blocks.append((name, "\n".join(lines[start : i + 1])))
+                start = None
+    return blocks
+
+
+def joined_file(item: Any, comp: Any, mask_png: Path) -> Path:  # ruff: ignore[any-type]
+    """Write a composition putting this tool's fill upstream of the one the operator already built.
+
+    A clip carrying a title, a grade or a paint fix must not lose it to the repair, and importing
+    REPLACES a composition — so the two are joined into one file first and that file is imported.
+
+    Returns:
+        The merged composition's path.
+
+    Raises:
+        RuntimeError: when the operator's graph cannot be read or joined, so the clip is left alone.
+
+    """
+    kinds: dict[str, str] = {}
+    for tool in comp.GetToolList().values():
+        kind = str(tool.GetAttrs("TOOLS_RegID"))
+        if kind == "MediaIn" and str(tool.GetInput("ClipName")) == mask_png.name:
+            continue
+        kinds.setdefault(kind, str(tool.GetAttrs("TOOLS_Name")))
+    if "MediaIn" not in kinds or "MediaOut" not in kinds:
+        msg = "its composition carries no clip input or no output, so the fill has nowhere to sit"
+        raise RuntimeError(msg)
+    theirs = mask_png.with_suffix(".theirs.comp")
+    if not item.ExportFusionComp(str(theirs), 1):
+        msg = "the editor would not export it, so it is left exactly as it is"
+        raise RuntimeError(msg)
+    merged = merge_comps(comp_file(mask_png).read_text(), theirs.read_text(), (kinds["MediaIn"], kinds["MediaOut"]))
+    joined = mask_png.with_suffix(".joined.comp")
+    joined.write_text(merged)
+    return joined
+
+
+def merge_comps(ours: str, theirs: str, endpoints: tuple[str, str]) -> str:
+    """Put this tool's fill UPSTREAM of a composition the operator built, keeping both.
+
+    Damage sits at fixed sensor addresses, so the fill has to run before anything the operator does
+    to the picture — a grade, a warp, a crop. Their graph is therefore re-pointed at the fill's output
+    rather than at the clip, and the output is re-pointed at whatever used to feed it.
+
+    Their nodes keep their own names, which is why every node this tool ships carries a prefix of its
+    own: two graphs meeting in one composition would otherwise collide on the editor's default names.
+
+    Returns:
+        The merged composition, ready to import.
+
+    Raises:
+        RuntimeError: when the two graphs cannot be joined without losing one of them.
+
+    """
+    media_in, media_out = endpoints
+    ours_blocks = _tool_blocks(ours)
+    ours_names = {name for name, _ in ours_blocks}
+    sink = re.search(
+        rf"^\t\t{re.escape(media_out)} = [A-Z][A-Za-z]* \{{.*?SourceOp = \"([A-Za-z0-9_]+)\"",
+        ours,
+        re.DOTALL | re.MULTILINE,
+    )
+    if sink is None:
+        msg = "this tool's own composition names no output, so the operator's graph has nothing to follow"
+        raise RuntimeError(msg)
+    fill_out = sink.group(1)
+
+    carried: list[str] = []
+    their_sink: str | None = None
+    for name, block in _tool_blocks(theirs):
+        if name in {media_in, media_out}:
+            if name == media_out:
+                found = re.search(r'SourceOp = "([A-Za-z0-9_]+)"', block)
+                their_sink = found.group(1) if found else None
+            continue
+        if name in ours_names:
+            msg = f"the composition on this clip already names {name}, which this tool also ships"
+            raise RuntimeError(msg)
+        carried.append(str(re.sub(rf'SourceOp = "{re.escape(media_in)}"', f'SourceOp = "{fill_out}"', block)))
+    if their_sink is None or not carried:
+        msg = "the composition on this clip carries no graph between its own input and output"
+        raise RuntimeError(msg)
+
+    merged = str(
+        re.sub(
+            rf'(^\t\t{re.escape(media_out)} = [A-Z][A-Za-z]* \{{.*?SourceOp = )"[A-Za-z0-9_]+"',
+            rf'\g<1>"{their_sink}"',
+            ours,
+            count=1,
+            flags=re.DOTALL | re.MULTILINE,
+        ),
+    )
+    marker = f"\t\t{media_out} = "
+    at = merged.index(marker)
+    return merged[:at] + "\n".join(carried) + "\n" + merged[at:]
+
+
 def claim(comp: Any, mask_png: Path) -> int:  # ruff: ignore[any-type]
     """Take back the names the editor discarded when it imported the composition.
 
@@ -340,13 +455,32 @@ def claim(comp: Any, mask_png: Path) -> int:  # ruff: ignore[any-type]
     return taken
 
 
+def _feeders(tool: Any) -> list[Any]:  # ruff: ignore[any-type]
+    """Name the nodes wired into one node's main inputs.
+
+    Returns:
+        Every node feeding it, in input order.
+
+    """
+    found = []
+    for index in (1, 2, 3):
+        link = tool.FindMainInput(index)
+        fed = link.GetConnectedOutput() if link is not None else None
+        if fed is not None:
+            found.append(fed.GetTool())
+    return found
+
+
 def strip(comp: Any) -> int:  # ruff: ignore[any-type]
     """Remove this tool's own nodes and rejoin what they sat between.
 
     Only nodes this tool named are removed, because a composition is the operator's workspace: a
     title, a paint fix, a whole graph may already live there, and wiping it to install a repair
-    would destroy work that has nothing to do with the sensor. The output is reconnected to whatever
-    fed the fill, so a stripped composition renders exactly as it did before the repair was built.
+    would destroy work that has nothing to do with the sensor. Whatever READ the fill is reconnected to
+    whatever FED it, so a stripped composition renders exactly as it did before the repair was built —
+    which is the output on a clip that carried nothing, and the operator's own first node on a clip
+    that did. Reconnecting the output unconditionally would strand their graph outside the render
+    path, so their grade would silently stop applying rather than come back.
 
     Returns:
         How many nodes were removed.
@@ -356,19 +490,15 @@ def strip(comp: Any) -> int:  # ruff: ignore[any-type]
     mine = [tool for tool in tools.values() if _ours(tool)]
     if not mine:
         return 0
-    sink = next(_tools(comp, "MediaOut"), None)
     upstream = None
     for tool in mine:
-        for index in (1, 2, 3):
-            link = tool.FindMainInput(index)
-            fed = link.GetConnectedOutput() if link is not None else None
-            feeder = fed.GetTool() if fed is not None else None
-            if feeder is not None and not _ours(feeder):
-                upstream = feeder
+        upstream = next((fed for fed in _feeders(tool) if not _ours(fed)), upstream)
+    heirs = [tool for tool in tools.values() if not _ours(tool) and any(_ours(fed) for fed in _feeders(tool))]
     for tool in mine:
         tool.Delete()
-    if sink is not None and upstream is not None:
-        sink.ConnectInput("Input", upstream)
+    if upstream is not None:
+        for tool in heirs:
+            tool.ConnectInput("Input", upstream)
     return len(mine)
 
 
@@ -548,6 +678,12 @@ def _mask_named(comp: Any) -> Path | None:  # ruff: ignore[any-type]
 def strip_timeline(timeline: Any) -> int:  # ruff: ignore[any-type]
     """Take this tool's repair off every clip, leaving each composition as the operator left it.
 
+    A composition naming this tool's mask and carrying NOT ONE node of its own was built by a version
+    that shipped its graph unnamed, and that version repaired no clip holding the operator's work — so
+    every node there is this tool's and is claimed before it is removed. A composition that already
+    names some of its nodes may hold BOTH, and nothing in the names tells them apart, so it is left
+    exactly as it is rather than risking somebody's grade.
+
     The repair costs about eighty milliseconds a frame, which is a fifth of real time at 24fps — a
     price worth paying at export and not while editing. Stripping it after a render gives back a
     timeline that plays exactly as it did, with the damage visible, which is what the operator asked
@@ -564,7 +700,8 @@ def strip_timeline(timeline: Any) -> int:  # ruff: ignore[any-type]
             if comp is None:
                 continue
             named = _mask_named(comp)
-            if named is not None:
+            unnamed = not any(_ours(tool) for tool in comp.GetToolList().values())
+            if named is not None and unnamed:
                 claim(comp, named)
             removed += strip(comp)
     return removed
@@ -591,14 +728,18 @@ def apply_to_timeline(timeline: Any, mask_for: Callable[[Any], Path | None]) -> 
             continue
         comp = item.GetFusionCompByIndex(1)
         theirs = operator_nodes(comp) if comp is not None else []
+        source = comp_file(mask_png)
         if theirs:
-            refused.append(f"{item.GetName()} (carries {', '.join(sorted(theirs)[:3])})")
-            continue
-        if item.ImportFusionComp(str(comp_file(mask_png))) is None:
+            try:
+                source = joined_file(item, comp, mask_png)
+            except RuntimeError as why:
+                refused.append(f"{item.GetName()} (carries {', '.join(sorted(theirs)[:3])}: {why})")
+                continue
+        if item.ImportFusionComp(str(source)) is None:
             msg = f"{item.GetName()}: the editor refused the repair composition"
             raise RuntimeError(msg)
         landed = item.GetFusionCompByIndex(int(item.GetFusionCompCount()))
-        if landed is None or not claim(landed, mask_png):
+        if landed is None or not any(_ours(tool) for tool in landed.GetToolList().values()):
             msg = (
                 f"{item.GetName()}: the repair landed under names this tool cannot find again, so it could never come off"
             )

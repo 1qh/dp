@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the fixture clip is written by ffmpeg
 from pathlib import Path
@@ -743,3 +744,129 @@ def test_the_imported_repair_is_claimed_back_from_the_names_the_editor_gives_it(
     assert out.name == "MediaOut1", "the strip rejoins to the output, so it must keep its name"
     for tool in (mask_in, blur, custom):
         assert editor._ours(tool), f"{tool.name} is this tool's and must be findable again"
+
+
+_THEIRS = """Composition {
+\tTools = {
+\t\tMediaIn1 = Loader {
+\t\t\tInputs = { Index = Input { Value = "0", }, },
+\t\t},
+\t\tMyGrade = ColorCorrector {
+\t\t\tInputs = {
+\t\t\t\tInput = Input {
+\t\t\t\t\tSourceOp = "MediaIn1",
+\t\t\t\t\tSource = "Output",
+\t\t\t\t}
+\t\t\t},
+\t\t},
+\t\tMediaOut1 = Saver {
+\t\t\tInputs = {
+\t\t\t\tInput = Input {
+\t\t\t\t\tSourceOp = "MyGrade",
+\t\t\t\t\tSource = "Output",
+\t\t\t\t}
+\t\t\t},
+\t\t}
+\t},
+}
+"""
+
+
+def test_the_operator_graph_is_kept_and_the_fill_runs_before_it() -> None:
+    """A clip carrying a grade must not lose it to the repair, and must not be repaired after it.
+
+    Damage sits at fixed sensor addresses, so anything the operator does to the picture — a grade, a
+    warp, a crop — has to happen AFTER the fill or the fill replaces the wrong pixels. Importing
+    REPLACES a composition, so the two graphs are joined into one file before either reaches the clip.
+    """
+    ours = (Path(editor.__file__).with_name("repair.comp")).read_text().replace(editor.MASK_PLACEHOLDER, "/maps/m.png")
+    merged = editor.merge_comps(ours, _THEIRS, ("MediaIn1", "MediaOut1"))
+
+    blocks = dict(editor._tool_blocks(merged))
+    assert "MyGrade" in blocks, "the operator's own node must survive the join"
+
+    def reads(name: str) -> str:
+        found = re.search(r'SourceOp = "([A-Za-z0-9_]+)"', blocks[name])
+        assert found is not None, f"{name} names no source"
+        return str(found.group(1))
+
+    fill_out = reads("MediaOut1")
+    assert fill_out == "MyGrade", "the operator's node must be the last thing before the output"
+    assert reads("MyGrade").startswith(editor.NODE_PREFIX), "their graph must read the FILL, never the clip"
+
+    names = set(blocks)
+    dangling = set(re.findall(r'SourceOp = "([A-Za-z0-9_]+)"', merged)) - names
+    assert not dangling, f"the join left references to nodes that do not exist: {sorted(dangling)}"
+
+
+def test_stripping_gives_the_operator_their_own_chain_back() -> None:
+    """Reconnecting the OUTPUT would strand their graph outside the render path.
+
+    Their node read the fill, so it is the one that must be rejoined to what fed the fill; the output
+    already reads their node and must be left alone. Rejoining the output instead leaves the grade in
+    the composition and out of the picture, which is a silent change to what the export looks like.
+    """
+
+    class _Output:
+        """What a link reports as connected, which names the tool behind it."""
+
+        def __init__(self, tool: object) -> None:
+            self._tool = tool
+
+        def GetTool(self) -> object:  # ruff: ignore[invalid-function-name]
+            """Report the tool.
+
+            Returns:
+                The tool this output belongs to.
+
+            """
+            return self._tool
+
+    class _Link:
+        """One of a node's main inputs."""
+
+        def __init__(self, owner: _Wired) -> None:
+            self._owner = owner
+
+        def GetConnectedOutput(self) -> object | None:  # ruff: ignore[invalid-function-name]
+            """Report what feeds this input.
+
+            Returns:
+                The connected output, or None when nothing feeds it.
+
+            """
+            return _Output(self._owner.feed) if self._owner.feed is not None else None
+
+    class _Wired(_NamedTool):
+        """A node that remembers what feeds it."""
+
+        def __init__(self, reg: str, name: str) -> None:
+            super().__init__(reg, name)
+            self.feed: object | None = None
+
+        def FindMainInput(self, index: int) -> object | None:  # ruff: ignore[invalid-function-name]
+            """Report one main input.
+
+            Returns:
+                The first input, or None past it.
+
+            """
+            return _Link(self) if index == 1 else None
+
+        def ConnectInput(self, _which: str, tool: object) -> None:  # ruff: ignore[invalid-function-name]
+            """Rewire this input."""
+            self.feed = tool
+
+        def Delete(self) -> None:  # ruff: ignore[invalid-function-name]
+            """Remove the node."""
+
+    clip = _Wired("MediaIn", "MediaIn1")
+    fill = _Wired("Blur", f"{editor.NODE_PREFIX}T000")
+    grade = _Wired("ColorCorrector", "MyGrade")
+    out = _Wired("MediaOut", "MediaOut1")
+    fill.feed, grade.feed, out.feed = clip, fill, grade
+    comp = _LockingComp([clip, fill, grade, out])
+
+    assert editor.strip(comp) == 1, "only this tool's own node is removed"
+    assert grade.feed is clip, "their node must be rejoined to what fed the fill"
+    assert out.feed is grade, "the output must still read their node, not the clip"
