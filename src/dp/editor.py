@@ -308,12 +308,12 @@ def _ours(tool: Any) -> bool:  # ruff: ignore[any-type]
 def claim(comp: Any, mask_png: Path) -> int:  # ruff: ignore[any-type]
     """Take back the names the editor discarded when it imported the composition.
 
-    An import does NOT keep the names the template carries: the editor assigns its own defaults, so
-    every node arrives as `Blur1` or `CustomTool1` and nothing this tool built can be recognised
-    again. That is silent in the worst direction — the strip then matches nothing, removes nothing
-    and reports success, so the repair never comes back off and costs a fifth of real time on every
-    later playback with nothing saying why. Renaming after the import restores the identity the rest
-    of this module is built on.
+    A composition file carries whatever names its nodes had when it was exported, and the template was
+    exported from a graph built interactively — so most of it arrives as `Blur8` or `CustomTool7`,
+    which this tool never named and therefore cannot find again. That is silent in the worst
+    direction: the strip removes only what it named, reports how many, and says nothing about the
+    rest, so the repair stays on the timeline at a fifth of real time for every later playback with
+    nothing saying why. Claiming the whole graph is what makes the strip's own contract true.
 
     The clip's OWN endpoints keep their names, so the strip has something to rejoin. The mask arrives
     as a media input like the clip does, and is told apart by the file it names rather than by kind.

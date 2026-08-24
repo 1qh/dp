@@ -715,11 +715,12 @@ class _LockingComp:
 
 
 def test_the_imported_repair_is_claimed_back_from_the_names_the_editor_gives_it() -> None:
-    """An import DISCARDS the names the template carries and assigns the editor's own defaults.
+    """A composition file carries the names its nodes had when it was exported, not this tool's.
 
-    Nothing announces it: the strip then matches nothing, removes nothing and reports success, so the
-    repair never comes off and costs a fifth of real time on every later playback. Worse, the next run
-    reads those unclaimed nodes as the operator's own work and refuses to repair the clip at all.
+    Most of the template was built interactively and never named, so a strip keyed on the name removes
+    a fraction and leaves the rest — reporting a count for what went and nothing for what stayed, so
+    the repair keeps costing a fifth of real time on every later playback. Worse, the next run reads
+    those unclaimed nodes as the operator's own work and refuses to repair the clip at all.
 
     The clip's own endpoints must survive so the strip has something to rejoin, and the mask arrives
     as a media input exactly as the clip does — told apart by the file it names, never by its kind.
