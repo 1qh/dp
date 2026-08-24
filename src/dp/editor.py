@@ -402,7 +402,7 @@ def merge_comps(ours: str, theirs: str, endpoints: tuple[str, str]) -> str:
         if name in {media_in, media_out}:
             if name == media_out:
                 found = re.search(r'SourceOp = "([A-Za-z0-9_]+)"', block)
-                their_sink = found.group(1) if found else None
+                their_sink = str(found.group(1)) if found else None
             continue
         if name in ours_names:
             msg = f"the composition on this clip already names {name}, which this tool also ships"
