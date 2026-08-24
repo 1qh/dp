@@ -22,6 +22,7 @@ import importlib
 import re
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the editor's own prompt is dismissed through the platform
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -334,6 +335,10 @@ def joined_file(item: Any, comp: Any, mask_png: Path) -> Path:  # ruff: ignore[a
     A clip carrying a title, a grade or a paint fix must not lose it to the repair, and importing
     REPLACES a composition — so the two are joined into one file first and that file is imported.
 
+    Each call stages into a directory of its own, because a fixed path beside the mask is one name for
+    every clip on the timeline — two graded clips would then write the same file, and whichever ran
+    last would decide what both of them imported.
+
     Returns:
         The merged composition's path.
 
@@ -350,12 +355,13 @@ def joined_file(item: Any, comp: Any, mask_png: Path) -> Path:  # ruff: ignore[a
     if "MediaIn" not in kinds or "MediaOut" not in kinds:
         msg = "its composition carries no clip input or no output, so the fill has nowhere to sit"
         raise RuntimeError(msg)
-    theirs = mask_png.with_suffix(".theirs.comp")
+    stage = Path(tempfile.mkdtemp(prefix="dp-join-"))
+    theirs = stage / "theirs.comp"
     if not item.ExportFusionComp(str(theirs), 1):
         msg = "the editor would not export it, so it is left exactly as it is"
         raise RuntimeError(msg)
     merged = merge_comps(comp_file(mask_png).read_text(), theirs.read_text(), (kinds["MediaIn"], kinds["MediaOut"]))
-    joined = mask_png.with_suffix(".joined.comp")
+    joined = stage / "joined.comp"
     joined.write_text(merged)
     return joined
 
