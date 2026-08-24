@@ -1,6 +1,7 @@
 # Copyright (c) dp contributors. Licensed under the MIT License.
 from __future__ import annotations
 
+import ast
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the fixture clip is written by ffmpeg
 from pathlib import Path
@@ -628,3 +629,33 @@ def test_the_loader_prompt_is_dismissed_where_it_is_created() -> None:
     dismissed = source.index("dismiss_file_dialog(handle)", created)
     used = source.index("mask.Clip[1]", created)
     assert created < dismissed < used, "the prompt is dismissed before the loader is addressed"
+
+
+def test_every_module_the_written_entries_use_is_imported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compiling an entry proves its syntax and is blind to a name it never imports.
+
+    A missing import raises only when the line runs, and the render entry's `time` calls sit AFTER the
+    queue has been started — so the render would go, the repair would never come back off, and the
+    operator would be told nothing.
+    """
+    folder = tmp_path / "Utility"
+    folder.mkdir()
+    monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
+    editor.install_menu("/opt/dp")
+    for written in (editor.menu_target(), editor.render_menu_target()):
+        tree = ast.parse(written.read_text())
+        imported = {
+            alias.asname or alias.name.split(".")[0]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        }
+        used = {
+            node.value.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+        }
+        missing = sorted(
+            used - imported - {"fu", "bmd", "done", "back", "project", "resolve", "job", "win", "ui", "disp", "sys", "e"},
+        )
+        assert not missing, f"{written.name} uses {missing} and imports none of them"

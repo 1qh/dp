@@ -93,6 +93,7 @@ forgetting unrepresentable: the render is the repair.
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules")
 import DaVinciResolveScript as bmd  # noqa: E402
