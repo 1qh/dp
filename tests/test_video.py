@@ -1,7 +1,6 @@
 # Copyright (c) dp contributors. Licensed under the MIT License.
 from __future__ import annotations
 
-import ast
 import re
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the fixture clip is written by ffmpeg
@@ -524,8 +523,7 @@ def test_the_menu_entry_calls_the_installed_binary(tmp_path: Path, monkeypatch: 
     written = editor.install_menu("/opt/somewhere/dp")
     body = written.read_text()
     assert '"/opt/somewhere/dp"' in body, "the fallback path names the binary that was installed"
-    assert '[DP, "editor"]' in body, "the entry runs the editor verb rather than reimplementing it"
-    compile(body, str(written), "exec")
+    assert 'run("editor")' in body, "the entry runs the editor verb rather than reimplementing it"
 
 
 class _FakePool:
@@ -603,18 +601,39 @@ def test_a_clip_with_no_map_is_named_and_the_rest_are_still_repaired(
 def test_the_render_entry_repairs_before_it_renders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A step that must be remembered before every export is the one that eventually is not.
 
-    The combined entry has to refuse to render when the repair failed, or it would export the damage
-    it was invoked to remove.
+    The entry is a shim: the repair, the render and the strip are one verb of the tool, because three
+    separate acts leave two moments where one can be forgotten.
     """
     folder = tmp_path / "Utility"
     folder.mkdir()
     monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
     editor.install_menu("/opt/dp")
     body = (folder / editor.RENDER_MENU_NAME).read_text()
-    compile(body, "render", "exec")
-    assert body.index('[DP, "editor"]') < body.index("StartRendering"), "the repair runs before the render"
-    assert "raise SystemExit(1)" in body, "a failed repair must stop the render"
-    assert "GetRenderJobList" in body, "it renders what is queued rather than inventing a job"
+    assert '"editor --render"' in body, "the entry asks the tool for the whole act rather than staging it itself"
+    assert '"/opt/dp"' in body, "it names the binary that was installed"
+
+
+def test_the_menu_entries_are_written_in_a_language_the_editor_can_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The editor lists a menu script only in a language ITS OWN interpreter can load.
+
+    It cannot load Python here, and it does not say so: a `.py` entry is skipped in silence, so the
+    folder holds a correct script, the path is the one the vendor documents, a restart changes
+    nothing, and the operator simply has no entry. Lua is the language it always has.
+    """
+    folder = tmp_path / "Utility"
+    folder.mkdir()
+    monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
+    editor.install_menu("/opt/dp")
+
+    written = sorted(p.name for p in folder.iterdir())
+    assert written == ["Repair and render.lua", "Repair sensor damage.lua"], written
+    for name in written:
+        body = (folder / name).read_text()
+        assert "io.popen" in body, f"{name} must shell out to the tool rather than restate the repair"
+        assert "import " not in body, f"{name} reads as Python, which the editor will not list"
 
 
 def test_the_loader_prompt_is_dismissed_where_it_is_created() -> None:
@@ -630,36 +649,6 @@ def test_the_loader_prompt_is_dismissed_where_it_is_created() -> None:
     dismissed = source.index("dismiss_file_dialog(handle)", created)
     used = source.index("mask.Clip[1]", created)
     assert created < dismissed < used, "the prompt is dismissed before the loader is addressed"
-
-
-def test_every_module_the_written_entries_use_is_imported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Compiling an entry proves its syntax and is blind to a name it never imports.
-
-    A missing import raises only when the line runs, and the render entry's `time` calls sit AFTER the
-    queue has been started — so the render would go, the repair would never come back off, and the
-    operator would be told nothing.
-    """
-    folder = tmp_path / "Utility"
-    folder.mkdir()
-    monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
-    editor.install_menu("/opt/dp")
-    for written in (editor.menu_target(), editor.render_menu_target()):
-        tree = ast.parse(written.read_text())
-        imported = {
-            alias.asname or alias.name.split(".")[0]
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Import)
-            for alias in node.names
-        }
-        used = {
-            node.value.id
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-        }
-        missing = sorted(
-            used - imported - {"fu", "bmd", "done", "back", "project", "resolve", "job", "win", "ui", "disp", "sys", "e"},
-        )
-        assert not missing, f"{written.name} uses {missing} and imports none of them"
 
 
 class _NamedTool:

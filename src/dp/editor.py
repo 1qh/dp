@@ -46,113 +46,86 @@ NODE_PREFIX = "dpRepair"
 MASK_PLACEHOLDER = "__DP_MASK__"
 LUT_SUFFIX_MARKER = "CustomTool"
 TEMPLATE = Path(__file__).with_name("repair.comp")
-MENU_NAME = "Repair sensor damage.py"
-RENDER_MENU_NAME = "Repair and render.py"
 
 
-MENU_SCRIPT = """\"\"\"Build this camera's sensor repair into every clip on the current timeline.
+MENU_NAME = "Repair sensor damage.lua"
+RENDER_MENU_NAME = "Repair and render.lua"
 
-Dropped in the editor's own Utility scripts folder, so it appears under Workspace > Scripts and the
-whole routine is one click from inside the edit. It shells out to the installed `dp`, because that is
-the one place the repair is defined; this file only reports what it said.
-\"\"\"
+MENU_SCRIPT = """-- Build this camera's sensor repair into every clip on the current timeline.
+-- It shells out to the installed `dp`, because that is the one place the repair is defined.
+local DP = "{binary}"
 
-import shutil
-import subprocess
+local function run(args)
+  local pipe = io.popen(DP .. " " .. args .. " 2>&1")
+  local out = pipe:read("*a")
+  pipe:close()
+  return out
+end
 
-DP = shutil.which("dp") or "{binary}"
+local said = run("editor")
+print("[dp] " .. said)
+local ui, disp = fu.UIManager, bmd.UIDispatcher(fu.UIManager)
+local win = disp:AddWindow({{WindowTitle = "Sensor repair", ID = "dpmsg", Geometry = {{700, 400, 620, 220}}}},
+  ui:VGroup{{ui:TextEdit{{ID = "L", ReadOnly = true, PlainText = said}}, ui:Button{{ID = "OK", Text = "OK"}}}})
+win.On.OK.Clicked = function(ev) disp:ExitLoop() end
+win.On.dpmsg.Close = function(ev) disp:ExitLoop() end
+win:Show(); disp:RunLoop(); win:Hide()
+"""
 
+RENDER_SCRIPT = """-- Repair every clip, render whatever is queued, then take the repair back off.
+-- The three are one act because a step that must be REMEMBERED between them is the one that is not.
+local DP = "{binary}"
 
-def _say(title, message):
-    try:
-        ui = fu.UIManager                                      # noqa: F821
-        disp = bmd.UIDispatcher(ui)                            # noqa: F821
-        win = disp.AddWindow(
-            {{"WindowTitle": title, "ID": "dpmsg", "Geometry": [700, 400, 560, 180]}},
-            [ui.VGroup([ui.Label({{"ID": "L", "Text": message, "WordWrap": True}}),
-                        ui.Button({{"ID": "OK", "Text": "OK"}})])],
-        )
-        win.On.dpmsg.Close = lambda ev: disp.ExitLoop()
-        win.On.OK.Clicked = lambda ev: disp.ExitLoop()
-        win.Show(); disp.RunLoop(); win.Hide()
-    except Exception:
-        print(title + ": " + message)
+local function run(args)
+  local pipe = io.popen(DP .. " " .. args .. " 2>&1")
+  local out = pipe:read("*a")
+  pipe:close()
+  return out
+end
 
-
-done = subprocess.run([DP, "editor"], capture_output=True, text=True, check=False)
-out = (done.stdout or "").strip() or (done.stderr or "").strip()
-_say("Sensor repair" if done.returncode == 0 else "Sensor repair FAILED", out or "no output")
+local said = run("editor --render")
+print("[dp] " .. said)
+local ui, disp = fu.UIManager, bmd.UIDispatcher(fu.UIManager)
+local win = disp:AddWindow({{WindowTitle = "Repair and render", ID = "dpmsg", Geometry = {{700, 400, 620, 220}}}},
+  ui:VGroup{{ui:TextEdit{{ID = "L", ReadOnly = true, PlainText = said}}, ui:Button{{ID = "OK", Text = "OK"}}}})
+win.On.OK.Clicked = function(ev) disp:ExitLoop() end
+win.On.dpmsg.Close = function(ev) disp:ExitLoop() end
+win:Show(); disp:RunLoop(); win:Hide()
 """
 
 
-RENDER_SCRIPT = """\"\"\"Repair every clip on the current timeline, then start the render queue.
-
-The repair has to happen before an export or the export ships the damage, and a step that must be
-REMEMBERED before every render is the one that eventually is not. Folding the two together makes
-forgetting unrepresentable: the render is the repair.
-\"\"\"
-
-import shutil
-import subprocess
-import sys
-import time
-
-sys.path.insert(0, "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules")
-import DaVinciResolveScript as bmd  # noqa: E402
-
-DP = shutil.which("dp") or "{binary}"
+RENDER_SETTLE = 3
+RENDER_POLL = 5
 
 
-def _say(title, message):
-    try:
-        ui = fu.UIManager                                      # noqa: F821
-        disp = bmd.UIDispatcher(ui)
-        win = disp.AddWindow(
-            {{"WindowTitle": title, "ID": "dpmsg", "Geometry": [700, 400, 620, 200]}},
-            [ui.VGroup([ui.Label({{"ID": "L", "Text": message, "WordWrap": True}}),
-                        ui.Button({{"ID": "OK", "Text": "OK"}})])],
-        )
-        win.On.dpmsg.Close = lambda ev: disp.ExitLoop()
-        win.On.OK.Clicked = lambda ev: disp.ExitLoop()
-        win.Show(); disp.RunLoop(); win.Hide()
-    except Exception:
-        print(title + ": " + message)
+def render_and_strip(project: Any, timeline: Any) -> str:  # ruff: ignore[any-type]
+    """Start whatever is queued, wait for it, then take the repair back off.
 
+    The repair has to be on the clips while the file is written and nowhere else, so the three belong
+    in one act — a step that must be REMEMBERED between them is the one that eventually is not.
 
-done = subprocess.run([DP, "editor"], capture_output=True, text=True, check=False)
-out = (done.stdout or "").strip() or (done.stderr or "").strip()
-if done.returncode != 0:
-    _say("Sensor repair FAILED - nothing rendered", out or "no output")
-    raise SystemExit(1)
+    Returns:
+        What happened, for the operator to read.
 
-resolve = bmd.scriptapp("Resolve")
-project = resolve.GetProjectManager().GetCurrentProject()
-jobs = project.GetRenderJobList()
-if not jobs:
-    _say("Repaired, but nothing is queued", out + "\\n\\nAdd a render job on the Deliver page, then run this again.")
-    raise SystemExit(0)
-project.StartRendering([job["JobId"] for job in jobs])
-time.sleep(3)
+    Raises:
+        RuntimeError: when the queue will not start, since a render nobody watched is not a render.
 
-started = project.IsRenderingInProgress() or any(
-    project.GetRenderJobStatus(job["JobId"]).get("JobStatus") != "Ready" for job in jobs
-)
-if not started:
-    _say(
-        "Repaired, but the render did not start",
-        out + "\\n\\nThe editor refused to start the queue, which it does while a dialog is open "
-        "anywhere in the application. Close any open dialog and start the render yourself.",
+    """
+    jobs = project.GetRenderJobList()
+    if not jobs:
+        return "nothing is queued, so nothing was rendered; add a render job on the Deliver page"
+    project.StartRendering([job["JobId"] for job in jobs])
+    time.sleep(RENDER_SETTLE)
+    started = project.IsRenderingInProgress() or any(
+        project.GetRenderJobStatus(job["JobId"]).get("JobStatus") != "Ready" for job in jobs
     )
-    raise SystemExit(1)
-deadline = time.time() + 6 * 60 * 60
-while project.IsRenderingInProgress() and time.time() < deadline:
-    time.sleep(5)
-back = subprocess.run([DP, "editor", "--strip"], capture_output=True, text=True, check=False)
-_say(
-    "Rendered, and the repair is back off",
-    out + "\\n\\nRendered " + str(len(jobs)) + " job(s). " + (back.stdout or back.stderr or "").strip(),
-)
-"""
+    if not started:
+        msg = "the editor would not start the queue, which it refuses while a dialog is open anywhere in it"
+        raise RuntimeError(msg)
+    while project.IsRenderingInProgress():
+        time.sleep(RENDER_POLL)
+    removed = strip_timeline(timeline)
+    return f"rendered {len(jobs)} job(s), and the repair is back off: {removed} nodes removed"
 
 
 def render_menu_target() -> Path:

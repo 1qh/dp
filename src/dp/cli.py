@@ -523,6 +523,37 @@ def _verdict(masks: _Masks, built: int, missing: list[str], timeline: Any, *, ch
     return 0
 
 
+def _strip_or_render(args: argparse.Namespace, timeline: Any, masks: _Masks, project: Any) -> int:  # ruff: ignore[any-type]
+    """Take the repair off, or put it on for one render and take it off again.
+
+    Returns:
+        The process status.
+
+    """
+    if args.render:
+        return _repair_then_render(timeline, masks, project)
+    removed = editor.strip_timeline(timeline)
+    sys.stdout.write(f"ok the repair is off {timeline.GetName()}, {removed} nodes removed\n")
+    return 0
+
+
+def _repair_then_render(timeline: Any, masks: _Masks, project: Any) -> int:  # ruff: ignore[any-type]
+    """Repair every clip, render what is queued, and take the repair off again.
+
+    Returns:
+        The process status.
+
+    """
+    try:
+        built = editor.apply_to_timeline(timeline, masks.for_item)
+        said = editor.render_and_strip(project, timeline)
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    sys.stdout.write(f"ok repaired {built} clips on {timeline.GetName()}, then {said}\n")
+    return 0
+
+
 def editor_fix(args: argparse.Namespace) -> int:
     """Build the repair into every clip on the editor's open timeline.
 
@@ -546,12 +577,10 @@ def editor_fix(args: argparse.Namespace) -> int:
         sys.stderr.write("no timeline is open, so there is nothing to repair\n")
         return 1
 
-    if args.strip:
-        removed = editor.strip_timeline(timeline)
-        sys.stdout.write(f"ok the repair is off {timeline.GetName()}, {removed} nodes removed\n")
-        return 0
     masks = _Masks(args.mode)
     missing: list[str] = []
+    if args.strip or args.render:
+        return _strip_or_render(args, timeline, masks, project)
     try:
         if args.check:
             built, missing = editor.coverage(timeline, masks.for_item)
@@ -600,6 +629,11 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         "--install-menu",
         action="store_true",
         help="add a one-click entry to the editor's own Scripts menu, and change no timeline",
+    )
+    p_editor.add_argument(
+        "--render",
+        action="store_true",
+        help="repair, render whatever is queued, then take the repair back off",
     )
     p_editor.add_argument(
         "--strip",
