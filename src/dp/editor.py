@@ -19,7 +19,10 @@ reason the still path solves Laplace rather than averaging.
 from __future__ import annotations
 
 import importlib
+import os
+import plistlib
 import re
+import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the editor's own prompt is dismissed through the platform
 import sys
 import tempfile
@@ -680,6 +683,97 @@ def _mask_named(comp: Any) -> Path | None:  # ruff: ignore[any-type]
 
 
 CACHE_SETTINGS = (("perfRenderCacheMode", "smart"), ("perfAutoRenderCacheFuEffect", "1"))
+
+
+PAUSE = Path.home() / ".local/share/dp/watch-paused"
+
+
+WATCH_LABEL = "dp.repair-watch"
+LAUNCHCTL = shutil.which("launchctl") or "/bin/launchctl"
+
+
+def watch_target() -> Path:
+    """Where the machine's own launcher looks for the watch it starts at login.
+
+    Returns:
+        The launch-agent's path, whether or not it exists yet.
+
+    """
+    return Path.home() / "Library/LaunchAgents" / f"{WATCH_LABEL}.plist"
+
+
+def install_watch(binary: str, every: int) -> Path:
+    """Start the watch at login, so the repair follows the operator rather than being remembered.
+
+    Why a service rather than a habit: the repair rides in a clip's own composition, so a clip added
+    later and a NEW TIMELINE built from the same media both carry none — and the export after that
+    ships the damage in silence. A watch closes that, and a watch nobody starts closes nothing.
+
+    The agent carries the PATH this was installed from, because the machine's launcher gives a service
+    a minimal one — and the tools that read a clip's camera live where that PATH does not look, so the
+    watch would resolve no mask, skip every clip, and report a timeline it had judged nothing about.
+
+    Returns:
+        The launch agent's path.
+
+    Raises:
+        RuntimeError: when the machine's launcher refuses it, since a watch that is not running is
+            indistinguishable from one that has nothing to do.
+
+    """
+    logs = Path.home() / "Library/Logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    target = watch_target()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    body = plistlib.dumps({
+        "Label": WATCH_LABEL,
+        "ProgramArguments": [binary, "editor", "--watch", "--every", str(every)],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 30,
+        "EnvironmentVariables": {"PATH": os.environ.get("PATH", "")},
+        "StandardOutPath": str(logs / f"{WATCH_LABEL}.log"),
+        "StandardErrorPath": str(logs / f"{WATCH_LABEL}.log"),
+    })
+    target.write_bytes(body)
+    subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] reason: the machine's own launcher, with no operator input
+        [LAUNCHCTL, "unload", str(target)],
+        capture_output=True,
+        check=False,
+    )
+    done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] reason: the machine's own launcher, with no operator input
+        [LAUNCHCTL, "load", "-w", str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if done.returncode != 0:
+        msg = f"the machine's launcher refused the watch: {(done.stderr or done.stdout).strip()}"
+        raise RuntimeError(msg)
+    return target
+
+
+def paused() -> bool:
+    """Say whether the operator has asked for the repair to stay off.
+
+    Returns:
+        True while a strip is meant to hold, so the watch leaves the timeline alone.
+
+    """
+    return PAUSE.exists()
+
+
+def hold(*, off: bool) -> None:
+    """Record whether the repair is meant to stay off, so the watch and a strip do not fight.
+
+    A strip is a deliberate act — the operator wants the fill gone — and a watch that puts it straight
+    back would make that impossible to express. Building the repair again clears the hold.
+    """
+    PAUSE.parent.mkdir(parents=True, exist_ok=True)
+    if off:
+        PAUSE.touch()
+    elif PAUSE.exists():
+        PAUSE.unlink()
 
 
 def cache_the_fill(project: Any) -> list[str]:  # ruff: ignore[any-type]

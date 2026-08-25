@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import plistlib
 import re
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the fixture clip is written by ffmpeg
@@ -929,3 +930,39 @@ def test_a_refused_cache_setting_is_named_rather_than_passed_over() -> None:
     project.refuse = "perfRenderCacheMode"
     with pytest.raises(RuntimeError, match="perfRenderCacheMode"):
         editor.cache_the_fill(project)
+
+
+def test_a_strip_holds_against_the_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Taking the fill off is a deliberate act, so a watch that puts it back makes it unsayable.
+
+    Building the repair again is the operator saying they want it on, which is what clears the hold.
+    """
+    monkeypatch.setattr(editor, "PAUSE", tmp_path / "watch-paused")
+    assert not editor.paused(), "nothing is held before a strip"
+    editor.hold(off=True)
+    assert editor.paused(), "a strip holds, so the watch leaves the timeline alone"
+    editor.hold(off=False)
+    assert not editor.paused(), "building it again releases the hold"
+    editor.hold(off=False), "releasing twice is not an error"
+
+
+def test_the_watch_agent_carries_a_path_that_can_read_a_clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A service gets a MINIMAL path, and the tools that read a clip's camera do not live on it.
+
+    Without the installing shell's own path the watch resolves no mask, passes over every clip, and
+    reports a timeline it has judged nothing about — which reads exactly like a timeline with no
+    damage on it.
+    """
+    target = tmp_path / "dp.repair-watch.plist"
+    monkeypatch.setattr(editor, "watch_target", lambda: target)
+    monkeypatch.setattr(editor.subprocess, "run", lambda *a, **_: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setenv("PATH", "/opt/somewhere/bin:/usr/bin")
+
+    editor.install_watch("/opt/dp", 10)
+    body = plistlib.loads(target.read_bytes())
+
+    assert body["ProgramArguments"] == ["/opt/dp", "editor", "--watch", "--every", "10"]
+    assert body["EnvironmentVariables"]["PATH"] == "/opt/somewhere/bin:/usr/bin", (
+        "the agent must look where the tools that read a clip actually are"
+    )
+    assert body["KeepAlive"] is True, "a watch that stays dead closes nothing"
