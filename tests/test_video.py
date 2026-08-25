@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-import plistlib
 import re
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the fixture clip is written by ffmpeg
@@ -871,98 +870,3 @@ def test_stripping_gives_the_operator_their_own_chain_back() -> None:
     assert editor.strip(comp) == 1, "only this tool's own node is removed"
     assert grade.feed is clip, "their node must be rejoined to what fed the fill"
     assert out.feed is grade, "the output must still read their node, not the clip"
-
-
-class _Project:
-    """A project whose settings can be read and written, as the editor's own is."""
-
-    def __init__(self, settings: dict[str, str]) -> None:
-        self.settings = settings
-        self.refuse: str | None = None
-
-    def GetSetting(self, name: str) -> str:  # ruff: ignore[invalid-function-name]
-        """Report one setting.
-
-        Returns:
-            Its value, or an empty string when the project carries none.
-
-        """
-        return self.settings.get(name, "")
-
-    def SetSetting(self, name: str, value: str) -> bool:  # ruff: ignore[invalid-function-name]
-        """Write one setting.
-
-        Returns:
-            Whether the editor accepted it.
-
-        """
-        if name == self.refuse:
-            return False
-        self.settings[name] = value
-        return True
-
-
-def test_the_fill_is_cached_so_it_can_stay_on() -> None:
-    """Taking the fill off after a render is what makes the ORDINARY render button ship the damage.
-
-    The fill costs about eighty milliseconds a frame, which is the only reason to remove it — and the
-    editor's own smart cache renders a clip carrying a Fusion effect once and plays the cached frames
-    back. With that on, the repair stays on every clip and every render carries it, however the
-    operator starts one, so nothing has to be remembered.
-    """
-    project = _Project({"perfRenderCacheMode": "none", "perfAutoRenderCacheFuEffect": "0"})
-    changed = editor.cache_the_fill(project)
-
-    assert project.GetSetting("perfRenderCacheMode") == "smart", "an uncached fill costs every playback"
-    assert project.GetSetting("perfAutoRenderCacheFuEffect") == "1", "the fill IS a Fusion effect, so it must be cached"
-    assert sorted(changed) == ["perfAutoRenderCacheFuEffect", "perfRenderCacheMode"]
-
-    assert not editor.cache_the_fill(project), "an editor already set that way is left alone"
-
-
-def test_a_refused_cache_setting_is_named_rather_than_passed_over() -> None:
-    """Leaving the fill on WITHOUT the cache costs a fifth of real time on every playback.
-
-    That is the trade the cache exists to remove, so an editor that will not take the setting is a
-    finding rather than something to carry on past.
-    """
-    project = _Project({})
-    project.refuse = "perfRenderCacheMode"
-    with pytest.raises(RuntimeError, match="perfRenderCacheMode"):
-        editor.cache_the_fill(project)
-
-
-def test_a_strip_holds_against_the_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Taking the fill off is a deliberate act, so a watch that puts it back makes it unsayable.
-
-    Building the repair again is the operator saying they want it on, which is what clears the hold.
-    """
-    monkeypatch.setattr(editor, "PAUSE", tmp_path / "watch-paused")
-    assert not editor.paused(), "nothing is held before a strip"
-    editor.hold(off=True)
-    assert editor.paused(), "a strip holds, so the watch leaves the timeline alone"
-    editor.hold(off=False)
-    assert not editor.paused(), "building it again releases the hold"
-    editor.hold(off=False), "releasing twice is not an error"
-
-
-def test_the_watch_agent_carries_a_path_that_can_read_a_clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A service gets a MINIMAL path, and the tools that read a clip's camera do not live on it.
-
-    Without the installing shell's own path the watch resolves no mask, passes over every clip, and
-    reports a timeline it has judged nothing about — which reads exactly like a timeline with no
-    damage on it.
-    """
-    target = tmp_path / "dp.repair-watch.plist"
-    monkeypatch.setattr(editor, "watch_target", lambda: target)
-    monkeypatch.setattr(editor.subprocess, "run", lambda *a, **_: subprocess.CompletedProcess(a, 0, "", ""))
-    monkeypatch.setenv("PATH", "/opt/somewhere/bin:/usr/bin")
-
-    editor.install_watch("/opt/dp", 10)
-    body = plistlib.loads(target.read_bytes())
-
-    assert body["ProgramArguments"] == ["/opt/dp", "editor", "--watch", "--every", "10"]
-    assert body["EnvironmentVariables"]["PATH"] == "/opt/somewhere/bin:/usr/bin", (
-        "the agent must look where the tools that read a clip actually are"
-    )
-    assert body["KeepAlive"] is True, "a watch that stays dead closes nothing"

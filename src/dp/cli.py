@@ -4,9 +4,8 @@ from __future__ import annotations
 import argparse
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the metadata reader is a separate tool
 import sys
-import time
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 import numpy as np
 import rawpy
@@ -524,92 +523,6 @@ def _verdict(masks: _Masks, built: int, missing: list[str], timeline: Any, *, ch
     return 0
 
 
-def _install_watch(every: int) -> int:
-    """Have the machine start the watch at login, so nothing about the repair is remembered.
-
-    Returns:
-        The process status.
-
-    """
-    try:
-        written = editor.install_watch(sys.argv[0], every)
-    except RuntimeError as exc:
-        sys.stderr.write(f"{exc}\n")
-        return 1
-    sys.stdout.write(f"ok the repair follows the editor from now on -> {written.name}\n")
-    return 0
-
-
-def _build_and_cache(timeline: Any, masks: _Masks, project: Any) -> int:  # ruff: ignore[any-type]
-    """Build the repair into every clip it can serve, and make the editor cache it.
-
-    The three belong together: the fill is built, the editor is told to cache it so it can stay on,
-    and any hold a strip left is cleared, because building it again is the operator saying they want
-    it on.
-
-    Returns:
-        How many clips carry the repair.
-
-    """
-    built = editor.apply_to_timeline(timeline, masks.for_item)
-    editor.cache_the_fill(project)
-    editor.hold(off=False)
-    return built
-
-
-def _say_line(line: str) -> None:
-    """Say one line and flush it, so a watched log is current rather than buffered."""
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
-
-
-def _sweep_once(masks: _Masks, served: str) -> str:
-    """Repair whatever the open timeline is missing, once.
-
-    Returns:
-        The name of the timeline it looked at, so a quiet pass is only announced when it changes.
-
-    """
-    handle = editor.connect()
-    project = handle.GetProjectManager().GetCurrentProject()
-    timeline = None if project is None else project.GetCurrentTimeline()
-    if timeline is None or editor.paused():
-        return served
-    name = str(timeline.GetName())
-    carried, missing = editor.coverage(timeline, masks.for_item)
-    if missing:
-        built = _build_and_cache(timeline, masks, project)
-        _say_line(f"ok repaired {built} clips on {name}, which carried {carried}")
-    elif carried == 0:
-        _say_line(f"{name}: no clip could be served, so nothing here is judged: {masks.why()}")
-    elif name != served:
-        _say_line(f"ok {name} already carries the repair on {carried} clips")
-    return name
-
-
-def _watch_forever(mode: str | None, every: int) -> NoReturn:
-    """Keep the open timeline repaired, so no render has to be remembered.
-
-    The repair rides in a clip's own composition, so a clip added later and a NEW TIMELINE built from
-    the same media both carry none — and the export that follows ships the damage in silence. Running
-    once therefore means once per timeline, which is the remembering this route exists to remove. This
-    watches instead: whenever the editor has a timeline open and a clip on it lacks the repair, it
-    builds it in.
-
-    A strip HOLDS, because taking the fill off is a deliberate act and a watch that undoes it would
-    make that impossible to say.
-
-    """
-    masks = _Masks(mode)
-    served = ""
-    while True:
-        try:
-            served = _sweep_once(masks, served)
-        except RuntimeError as exc:
-            _say_line(f"waiting: {exc}")
-        time.sleep(every)
-
-
 def editor_fix(args: argparse.Namespace) -> int:
     """Build the repair into every clip on the editor's open timeline.
 
@@ -620,12 +533,8 @@ def editor_fix(args: argparse.Namespace) -> int:
         The process status.
 
     """
-    installers = {"install_menu": _install_menu, "install_watch": lambda: _install_watch(args.every)}
-    for flag, run in installers.items():
-        if getattr(args, flag):
-            return run()
-    if args.watch:
-        _watch_forever(args.mode, args.every)
+    if args.install_menu:
+        return _install_menu()
     try:
         handle = editor.connect()
     except RuntimeError as exc:
@@ -639,7 +548,6 @@ def editor_fix(args: argparse.Namespace) -> int:
 
     if args.strip:
         removed = editor.strip_timeline(timeline)
-        editor.hold(off=True)
         sys.stdout.write(f"ok the repair is off {timeline.GetName()}, {removed} nodes removed\n")
         return 0
     masks = _Masks(args.mode)
@@ -648,7 +556,7 @@ def editor_fix(args: argparse.Namespace) -> int:
         if args.check:
             built, missing = editor.coverage(timeline, masks.for_item)
         else:
-            built = _build_and_cache(timeline, masks, project)
+            built = editor.apply_to_timeline(timeline, masks.for_item)
     except RuntimeError as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
@@ -698,17 +606,6 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         action="store_true",
         help="take the repair back off, leaving each composition as it was",
     )
-    p_editor.add_argument(
-        "--install-watch",
-        action="store_true",
-        help="start the watch at login, so a clip added later or a new timeline is repaired without asking",
-    )
-    p_editor.add_argument(
-        "--watch",
-        action="store_true",
-        help="keep the open timeline repaired, so a clip added later or a new timeline is never missed",
-    )
-    p_editor.add_argument("--every", type=int, default=10, help="seconds between looks, with --watch")
     p_editor.add_argument(
         "--check",
         action="store_true",
