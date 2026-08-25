@@ -540,14 +540,23 @@ def _strip_or_render(args: argparse.Namespace, timeline: Any, masks: _Masks, pro
 def _repair_then_render(timeline: Any, masks: _Masks, project: Any) -> int:  # ruff: ignore[any-type]
     """Repair every clip, render what is queued, and take the repair off again.
 
+    A render that does not happen leaves the fill standing on every clip, which is the eighty
+    milliseconds a frame the operator declined to pay while editing — so a refusal puts the timeline
+    back the way it was before saying so.
+
     Returns:
         The process status.
 
     """
     try:
         built = editor.apply_to_timeline(timeline, masks.for_item)
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    try:
         said = editor.render_and_strip(project, timeline)
     except RuntimeError as exc:
+        editor.strip_timeline(timeline)
         sys.stderr.write(f"{exc}\n")
         return 1
     sys.stdout.write(f"ok repaired {built} clips on {timeline.GetName()}, then {said}\n")

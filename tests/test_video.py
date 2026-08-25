@@ -523,7 +523,7 @@ def test_the_menu_entry_calls_the_installed_binary(tmp_path: Path, monkeypatch: 
     written = editor.install_menu("/opt/somewhere/dp")
     body = written.read_text()
     assert '"/opt/somewhere/dp"' in body, "the fallback path names the binary that was installed"
-    assert 'run("editor")' in body, "the entry runs the editor verb rather than reimplementing it"
+    assert 'run("editor --render")' in body, "the entry runs the editor verb rather than reimplementing it"
 
 
 class _FakePool:
@@ -608,7 +608,7 @@ def test_the_render_entry_repairs_before_it_renders(tmp_path: Path, monkeypatch:
     folder.mkdir()
     monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
     editor.install_menu("/opt/dp")
-    body = (folder / editor.RENDER_MENU_NAME).read_text()
+    body = (folder / editor.MENU_NAME).read_text()
     assert '"editor --render"' in body, "the entry asks the tool for the whole act rather than staging it itself"
     assert '"/opt/dp"' in body, "it names the binary that was installed"
 
@@ -629,7 +629,7 @@ def test_the_menu_entries_are_written_in_a_language_the_editor_can_list(
     editor.install_menu("/opt/dp")
 
     written = sorted(p.name for p in folder.iterdir())
-    assert written == ["Repair and render.lua", "Repair sensor damage.lua"], written
+    assert written == ["Repair and render.lua"], "one entry, because the export is the only moment it is needed"
     for name in written:
         body = (folder / name).read_text()
         assert "io.popen" in body, f"{name} must shell out to the tool rather than restate the repair"
@@ -859,3 +859,115 @@ def test_stripping_gives_the_operator_their_own_chain_back() -> None:
     assert editor.strip(comp) == 1, "only this tool's own node is removed"
     assert grade.feed is clip, "their node must be rejoined to what fed the fill"
     assert out.feed is grade, "the output must still read their node, not the clip"
+
+
+class _Renderless:
+    """A project with nothing queued and no export location chosen."""
+
+    def __init__(self, target: str = "", *, queued: bool = False) -> None:
+        self.target = target
+        self.jobs: list[dict[str, str]] = [{"JobId": "j1"}] if queued else []
+        self.added = 0
+
+    def GetRenderJobList(self) -> list[dict[str, str]]:  # ruff: ignore[invalid-function-name]
+        """Report the queue.
+
+        Returns:
+            Whatever is queued.
+
+        """
+        return self.jobs
+
+    def GetSetting(self, _name: str) -> str:  # ruff: ignore[invalid-function-name]
+        """Report the export location.
+
+        Returns:
+            The location, empty when none is chosen.
+
+        """
+        return self.target
+
+    def AddRenderJob(self) -> str:  # ruff: ignore[invalid-function-name]
+        """Queue a job from the Deliver page's own settings.
+
+        Returns:
+            The job's id.
+
+        """
+        self.added += 1
+        self.jobs = [{"JobId": "queued"}]
+        return "queued"
+
+    def StartRendering(self, _ids: list[str]) -> bool:  # ruff: ignore[invalid-function-name]
+        """Start the queue.
+
+        Returns:
+            Whether it started.
+
+        """
+        self.started = True
+        return True
+
+    @staticmethod
+    def IsRenderingInProgress() -> bool:  # ruff: ignore[invalid-function-name]
+        """Say whether a render is running.
+
+        Returns:
+            False, since the fake finishes at once.
+
+        """
+        return False
+
+    @staticmethod
+    def GetRenderJobStatus(_job: str) -> dict[str, str]:  # ruff: ignore[invalid-function-name]
+        """Report one job's state.
+
+        Returns:
+            A state that is no longer Ready, which is how a started queue reads.
+
+        """
+        return {"JobStatus": "Rendering"}
+
+
+def test_an_empty_queue_is_refused_rather_than_reported_beside_an_ok() -> None:
+    """An export that did not happen is not a quiet success.
+
+    The operator asked for a file; reporting `nothing was rendered` at the end of a line that opens
+    with `ok` reads as the repair having worked, which it did, and hides that no file was written.
+    """
+    with pytest.raises(RuntimeError, match="names no export location"):
+        editor.render_and_strip(_Renderless(), None)
+
+
+def test_the_export_location_the_deliver_page_names_is_queued_without_asking() -> None:
+    """Making the operator add the job by hand is the second action this entry exists to remove.
+
+    Where the Deliver page already names a location, the settings on it ARE the export they asked
+    for, so the job is queued from them rather than refused.
+    """
+    project = _Renderless(target=str(Path("somewhere") / "exports"))
+    assert project.jobs == [], "nothing is queued before the entry runs"
+    said = editor.render_and_strip(project, _FakeTimeline({}))
+    assert project.added == 1, "the job is queued from the settings the operator already chose"
+    assert "rendered 1 job" in said, said
+
+
+def test_a_refused_render_leaves_the_edit_as_it_found_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A render that does not happen must not leave the fill standing on the clips.
+
+    The fill is eighty milliseconds a frame, which the operator declined to pay while editing — so a
+    refusal that leaves it on hands them a slower timeline and no file, which is the worst of both.
+    """
+    stripped: list[str] = []
+    monkeypatch.setattr(editor, "apply_to_timeline", lambda *_: 1)
+    monkeypatch.setattr(editor, "strip_timeline", lambda *_: stripped.append("off") or 0)
+
+    def refuse(*_: object) -> str:
+        msg = "names no export location"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(editor, "render_and_strip", refuse)
+    status = cli._repair_then_render(_FakeTimeline({}), cli._Masks(None), _Renderless())
+
+    assert status == 1, "a render that did not happen is not a success"
+    assert stripped == ["off"], "the timeline goes back to what it was before the refusal is reported"

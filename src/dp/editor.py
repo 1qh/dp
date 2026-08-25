@@ -48,29 +48,8 @@ LUT_SUFFIX_MARKER = "CustomTool"
 TEMPLATE = Path(__file__).with_name("repair.comp")
 
 
-MENU_NAME = "Repair sensor damage.lua"
-RENDER_MENU_NAME = "Repair and render.lua"
-
-MENU_SCRIPT = """-- Build this camera's sensor repair into every clip on the current timeline.
--- It shells out to the installed `dp`, because that is the one place the repair is defined.
-local DP = "{binary}"
-
-local function run(args)
-  local pipe = io.popen(DP .. " " .. args .. " 2>&1")
-  local out = pipe:read("*a")
-  pipe:close()
-  return out
-end
-
-local said = run("editor")
-print("[dp] " .. said)
-local ui, disp = fu.UIManager, bmd.UIDispatcher(fu.UIManager)
-local win = disp:AddWindow({{WindowTitle = "Sensor repair", ID = "dpmsg", Geometry = {{700, 400, 620, 220}}}},
-  ui:VGroup{{ui:TextEdit{{ID = "L", ReadOnly = true, PlainText = said}}, ui:Button{{ID = "OK", Text = "OK"}}}})
-win.On.OK.Clicked = function(ev) disp:ExitLoop() end
-win.On.dpmsg.Close = function(ev) disp:ExitLoop() end
-win:Show(); disp:RunLoop(); win:Hide()
-"""
+MENU_NAME = "Repair and render.lua"
+LEGACY_MENU_NAME = "Repair sensor damage.lua"
 
 RENDER_SCRIPT = """-- Repair every clip, render whatever is queued, then take the repair back off.
 -- The three are one act because a step that must be REMEMBERED between them is the one that is not.
@@ -104,6 +83,11 @@ def render_and_strip(project: Any, timeline: Any) -> str:  # ruff: ignore[any-ty
     The repair has to be on the clips while the file is written and nowhere else, so the three belong
     in one act — a step that must be REMEMBERED between them is the one that eventually is not.
 
+    An empty queue is not a quiet success: it means the export the operator asked for did not happen,
+    so it is refused by name rather than reported beside an ok. Where the Deliver page names a location
+    the job is queued from those settings, since making the operator add it by hand is the second
+    action this entry exists to remove.
+
     Returns:
         What happened, for the operator to read.
 
@@ -113,7 +97,17 @@ def render_and_strip(project: Any, timeline: Any) -> str:  # ruff: ignore[any-ty
     """
     jobs = project.GetRenderJobList()
     if not jobs:
-        return "nothing is queued, so nothing was rendered; add a render job on the Deliver page"
+        target = str(project.GetSetting("targetDir") or "")
+        if not target:
+            msg = (
+                "nothing is queued and the Deliver page names no export location, so there is nothing to render "
+                "and no way to guess one: set the location on the Deliver page, then run this again"
+            )
+            raise RuntimeError(msg)
+        if not project.AddRenderJob():
+            msg = f"the editor would not queue a render into {target}"
+            raise RuntimeError(msg)
+        jobs = project.GetRenderJobList()
     project.StartRendering([job["JobId"] for job in jobs])
     time.sleep(RENDER_SETTLE)
     started = project.IsRenderingInProgress() or any(
@@ -126,16 +120,6 @@ def render_and_strip(project: Any, timeline: Any) -> str:  # ruff: ignore[any-ty
         time.sleep(RENDER_POLL)
     removed = strip_timeline(timeline)
     return f"rendered {len(jobs)} job(s), and the repair is back off: {removed} nodes removed"
-
-
-def render_menu_target() -> Path:
-    """Where the combined repair-and-render entry is written.
-
-    Returns:
-        The path, whether or not it exists yet.
-
-    """
-    return menu_target().with_name(RENDER_MENU_NAME)
 
 
 def menu_target() -> Path:
@@ -166,8 +150,10 @@ def install_menu(binary: str) -> Path:
     if not target.parent.is_dir():
         msg = f"no scripts folder at {target.parent}, so the editor would never show the entry"
         raise RuntimeError(msg)
-    target.write_text(MENU_SCRIPT.format(binary=binary))
-    render_menu_target().write_text(RENDER_SCRIPT.format(binary=binary))
+    target.write_text(RENDER_SCRIPT.format(binary=binary))
+    stale = target.with_name(LEGACY_MENU_NAME)
+    if stale.is_file():
+        stale.unlink()
     return target
 
 
