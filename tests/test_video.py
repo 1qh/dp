@@ -458,9 +458,19 @@ class _FakeComp:
 class _FakeItem:
     """A timeline clip carrying zero or more compositions."""
 
-    def __init__(self, name: str, comps: list[_FakeComp]) -> None:
+    def __init__(self, name: str, comps: list[_FakeComp], pool: object = None) -> None:
         self._name = name
         self._comps = comps
+        self._pool = pool
+
+    def GetMediaPoolItem(self) -> object:  # ruff: ignore[invalid-function-name]
+        """Report the media pool item behind the clip.
+
+        Returns:
+            The pool item, or None when the clip names none.
+
+        """
+        return self._pool
 
     def GetName(self) -> str:  # ruff: ignore[invalid-function-name]
         """Report the clip's name.
@@ -529,17 +539,18 @@ def test_the_menu_entry_calls_the_installed_binary(tmp_path: Path, monkeypatch: 
 class _FakePool:
     """A media pool item that names a file."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, scale: str = "1") -> None:
         self._path = path
+        self._scale = scale
 
-    def GetClipProperty(self, _name: str) -> str:  # ruff: ignore[invalid-function-name]
-        """Report the file behind the clip.
+    def GetClipProperty(self, name: str) -> str:  # ruff: ignore[invalid-function-name]
+        """Report one of the clip's properties.
 
         Returns:
-            The path.
+            The file behind the clip, or how far the editor upscales it before anything else runs.
 
         """
-        return self._path
+        return self._scale if name == "Super Scale" else self._path
 
 
 class _FakeClip:
@@ -598,18 +609,24 @@ def test_a_clip_with_no_map_is_named_and_the_rest_are_still_repaired(
     assert "other.mp4" in next(iter(masks.skipped.values()))
 
 
-def test_the_render_entry_repairs_before_it_renders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A step that must be remembered before every export is the one that eventually is not.
+def test_the_entry_repairs_and_then_asks_before_rendering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rendering the moment the repair lands removes the one chance to check the frames.
 
-    The entry is a shim: the repair, the render and the strip are one verb of the tool, because three
-    separate acts leave two moments where one can be forgotten.
+    The operator asked to look at the first frames and press Render themselves, so the entry repairs,
+    reports, and offers the render rather than taking it. Each choice is a verb of the tool, because
+    an entry that restated any of them would be a second home for the repair.
     """
     folder = tmp_path / "Utility"
     folder.mkdir()
     monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
     editor.install_menu("/opt/dp")
     body = (folder / editor.MENU_NAME).read_text()
-    assert '"editor --render"' in body, "the entry asks the tool for the whole act rather than staging it itself"
+
+    assert body.index('run("editor")') < body.index('run("editor --render")'), (
+        "the repair happens first and the render is offered, never taken"
+    )
+    for verb in ('run("editor")', 'run("editor --render")', 'run("editor --strip")'):
+        assert verb in body, f"the entry must offer {verb}"
     assert '"/opt/dp"' in body, "it names the binary that was installed"
 
 
@@ -971,3 +988,44 @@ def test_a_refused_render_leaves_the_edit_as_it_found_it(monkeypatch: pytest.Mon
 
     assert status == 1, "a render that did not happen is not a success"
     assert stripped == ["off"], "the timeline goes back to what it was before the refusal is reported"
+
+
+def test_the_written_entry_is_valid_lua(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A menu entry that does not parse fails in SILENCE: no window, no error, nothing done.
+
+    The editor gives a broken script no diagnosis at all, so the only signal is that clicking the entry
+    appears to do nothing — measured, a newline that collapsed inside a Lua string literal made the
+    whole entry inert while the file looked correct to read.
+    """
+    luac = shutil.which("luac")
+    if luac is None:
+        pytest.skip("no lua compiler on this machine to judge the entry with")
+    folder = tmp_path / "Utility"
+    folder.mkdir()
+    monkeypatch.setattr(editor, "menu_target", lambda: folder / editor.MENU_NAME)
+    written = editor.install_menu("/opt/dp")
+
+    done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] reason: the lua compiler resolved from PATH
+        [luac, "-p", str(written)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, f"the entry does not parse: {done.stderr.strip()}"
+
+
+def test_a_clip_the_editor_upscales_first_is_named_rather_than_silently_missed() -> None:
+    """SuperScale runs at the MEDIA POOL, so it is upstream of everything the timeline can do.
+
+    The picture reaching the repair has already been re-synthesised at twice the size, so the mask —
+    written in the camera's own readout coordinates — no longer addresses the damage, and the fill
+    lands on pixels that are not defective. MEASURED on a real 8K timeline: with SuperScale on, the
+    repair changed 0 of 13736 masked pixels and the export was identical; with it off, 11682.
+
+    Nothing about that is visible to the operator, so it is refused by name.
+    """
+    masks = cli._Masks("SONY ILCE-7C 3840x2160p24")
+    upscaled = _FakeItem("test.MP4", [], _FakePool(str(Path(__file__)), scale="2"))
+
+    assert masks.for_item(upscaled) is None, "a clip the editor upscales first cannot be repaired here"
+    assert "Super Scale" in masks.why(), masks.why()

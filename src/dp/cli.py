@@ -462,6 +462,14 @@ class _Masks:
         if not path or not Path(str(path)).is_file():
             self._note("the editor names no readable file for them", name)
             return None
+        scale = str(pool.GetClipProperty("Super Scale") or "1")
+        if scale not in {"1", ""}:
+            self._note(
+                "the editor upscales them before the repair can reach them, so set Super Scale to "
+                "'No scaling' and let the timeline scale, or repair the file with `dp video` first",
+                name,
+            )
+            return None
         try:
             mode = self._stated or video.identify(Path(str(path))).name
         except RuntimeError:
@@ -508,10 +516,18 @@ def _install_menu() -> int:
 def _verdict(masks: _Masks, built: int, missing: list[str], timeline: Any, *, checking: bool) -> int:  # ruff: ignore[any-type]
     """Report the run, refusing when a mapped clip carries no repair.
 
+    A run that could serve NO clip is refused too: `ok 0 clips repaired` reads as a success and means
+    the export still carries every defect, which is the one thing this verb exists to prevent.
+
     Returns:
         The process status.
 
     """
+    if not built and masks.skipped:
+        sys.stderr.write(
+            f"no clip on {timeline.GetName()} could be repaired, so nothing here is protected: {masks.why()}\n",
+        )
+        return 1
     if missing:
         named = ", ".join(missing)
         sys.stderr.write(

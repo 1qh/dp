@@ -51,8 +51,10 @@ TEMPLATE = Path(__file__).with_name("repair.comp")
 MENU_NAME = "Repair and render.lua"
 LEGACY_MENU_NAME = "Repair sensor damage.lua"
 
-RENDER_SCRIPT = """-- Repair every clip, render whatever is queued, then take the repair back off.
--- The three are one act because a step that must be REMEMBERED between them is the one that is not.
+MENU_TITLE = "Repair sensor damage"
+RENDER_SCRIPT = """-- Build the repair into every clip, then let the operator look before anything is rendered.
+-- Folding the render in would remove the one chance to check the first frames, and checking is the
+-- whole reason the repair is visible at all: the entry repairs, then ASKS.
 local DP = "{binary}"
 
 local function run(args)
@@ -62,13 +64,40 @@ local function run(args)
   return out
 end
 
-local said = run("editor --render")
+local HINT = [[
+
+Scrub the timeline and check the frames. Render yourself when it looks right, then run this
+again and choose Remove, so the edit is quick again.]]
+
+local said = run("editor")
 print("[dp] " .. said)
+
 local ui, disp = fu.UIManager, bmd.UIDispatcher(fu.UIManager)
-local win = disp:AddWindow({{WindowTitle = "Repair and render", ID = "dpmsg", Geometry = {{700, 400, 620, 220}}}},
-  ui:VGroup{{ui:TextEdit{{ID = "L", ReadOnly = true, PlainText = said}}, ui:Button{{ID = "OK", Text = "OK"}}}})
-win.On.OK.Clicked = function(ev) disp:ExitLoop() end
+local win = disp:AddWindow(
+  {{WindowTitle = "{title}", ID = "dpmsg", Geometry = {{700, 380, 660, 280}}}},
+  ui:VGroup{{
+    ui:TextEdit{{ID = "L", ReadOnly = true, PlainText = said .. HINT}},
+    ui:HGroup{{Weight = 0,
+      ui:Button{{ID = "KEEP", Text = "Leave it on, I will render"}},
+      ui:Button{{ID = "RENDER", Text = "Render now, then remove"}},
+      ui:Button{{ID = "OFF", Text = "Remove it now"}},
+    }},
+  }})
+
+local function finish(text)
+  win:Hide()
+  local done = disp:AddWindow(
+    {{WindowTitle = "{title}", ID = "dpdone", Geometry = {{700, 380, 660, 220}}}},
+    ui:VGroup{{ui:TextEdit{{ID = "M", ReadOnly = true, PlainText = text}}, ui:Button{{ID = "OK", Text = "OK"}}}})
+  done.On.OK.Clicked = function(ev) disp:ExitLoop() end
+  done.On.dpdone.Close = function(ev) disp:ExitLoop() end
+  done:Show(); disp:RunLoop(); done:Hide()
+end
+
+win.On.KEEP.Clicked = function(ev) disp:ExitLoop() end
 win.On.dpmsg.Close = function(ev) disp:ExitLoop() end
+win.On.RENDER.Clicked = function(ev) disp:ExitLoop(); finish(run("editor --render")) end
+win.On.OFF.Clicked = function(ev) disp:ExitLoop(); finish(run("editor --strip")) end
 win:Show(); disp:RunLoop(); win:Hide()
 """
 
@@ -150,7 +179,7 @@ def install_menu(binary: str) -> Path:
     if not target.parent.is_dir():
         msg = f"no scripts folder at {target.parent}, so the editor would never show the entry"
         raise RuntimeError(msg)
-    target.write_text(RENDER_SCRIPT.format(binary=binary))
+    target.write_text(RENDER_SCRIPT.format(binary=binary, title=MENU_TITLE))
     stale = target.with_name(LEGACY_MENU_NAME)
     if stale.is_file():
         stale.unlink()
