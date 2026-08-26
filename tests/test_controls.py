@@ -31,7 +31,8 @@ def test_no_planted_defect_survives_in_the_tree() -> None:
     """An interrupted control run leaves its plant live, and stale bytecode lets the suite pass over it.
 
     The plant is a real defect the moment the run that made it dies, so the tree is asked directly
-    rather than trusted to whatever a previous process cleaned up.
+    rather than trusted to whatever a previous process cleaned up. A plant that only ADDS text
+    leaves its own original in place, so presence of the plant is the whole test for that one.
     """
     if not CONTROLS.exists():
         pytest.skip(f"{CONTROLS} is absent, so no controls declare what a plant looks like")
@@ -43,6 +44,9 @@ def test_no_planted_defect_survives_in_the_tree() -> None:
         if not source.exists():
             continue
         text = source.read_text()
-        if new in text and old not in text:
+        if new in text and (old not in text or old in new):
             live.append(f"{module} carries {new!r} where {old!r} belongs")
-    assert not live, "a mutation control's plant is still in the tree: " + "; ".join(live)
+    assert not live, (
+        "a mutation control's plant is still in the tree, so either a control run was killed before "
+        "it could restore, or one is running RIGHT NOW and this reading is of a moving tree: " + "; ".join(live)
+    )
