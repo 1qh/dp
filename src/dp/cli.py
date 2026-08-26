@@ -465,8 +465,9 @@ class _Masks:
         scale = str(pool.GetClipProperty("Super Scale") or "1")
         if scale not in {"1", ""}:
             self._note(
-                "the editor upscales them before the repair can reach them, so set Super Scale to "
-                "'No scaling' and let the timeline scale, or repair the file with `dp video` first",
+                "the editor upscales them at the source, before the repair can reach them: set Super Scale "
+                "to 'No scaling' and upscale with an EFFECT on the clip instead, which runs after the repair "
+                "and still exports in one pass",
                 name,
             )
             return None
