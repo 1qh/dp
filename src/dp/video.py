@@ -12,9 +12,11 @@ and nothing in a scene can do that.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the decoder and muxer are separate tools
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -24,7 +26,6 @@ from .repair import Fill, fill_planes, solver_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
     from typing import IO
 
 BACKGROUND = 15
@@ -94,7 +95,7 @@ def _probe(clip: Path, keys: str) -> list[str]:
             properties at all.
 
     """
-    binary = shutil.which("ffprobe")
+    binary = find("ffprobe")
     if binary is None:
         msg = "ffprobe is not installed, so no clip can be identified"
         raise RuntimeError(msg)
@@ -136,7 +137,7 @@ def identify(clip: Path) -> Shape:
 
     """
     shape = geometry(clip)
-    exif = shutil.which("exiftool")
+    exif = find("exiftool")
     if exif is None:
         msg = "exiftool is not installed, so no clip can name its camera"
         raise RuntimeError(msg)
@@ -168,7 +169,7 @@ def frames(clip: Path, shape: Shape, stride: int = 1) -> Iterator[np.ndarray]:
         RuntimeError: when the decoder is absent.
 
     """
-    binary = shutil.which("ffmpeg")
+    binary = find("ffmpeg")
     if binary is None:
         msg = "ffmpeg is not installed, so no clip can be read"
         raise RuntimeError(msg)
@@ -404,8 +405,26 @@ COLOUR = "colr=nclx,BT2020,STDB67,BT2020,off"
 METADATA_TRACK = 3
 
 
+TOOL_DIRS = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/opt/local/bin"))
+
+
+def find(name: str) -> str | None:
+    """Look for a binary on PATH, then where a package manager puts one.
+
+    Returns:
+        Its path, or None when it is nowhere this looks.
+
+    """
+    return shutil.which(name) or shutil.which(name, path=os.pathsep.join(map(str, TOOL_DIRS)))
+
+
 def need(name: str) -> str:
-    """Resolve a required binary.
+    """Resolve a required binary, by PATH first and then where a package manager puts one.
+
+    A process the OPERATOR launches inherits their shell's path; one an APPLICATION launches does not,
+    and the tools this reads clips with live exactly where that shorter path does not look. Resolving
+    only by path therefore works from a terminal and fails from the editor's own menu, where it reads
+    as the CLIP being unreadable rather than the tool being unfindable.
 
     Returns:
         Its path.
@@ -414,7 +433,7 @@ def need(name: str) -> str:
         RuntimeError: when it is absent, since a silent skip would read as a clip with no defects.
 
     """
-    found = shutil.which(name)
+    found = find(name)
     if found is None:
         msg = f"{name} is not installed, so a clip cannot be repaired"
         raise RuntimeError(msg)
@@ -486,7 +505,7 @@ def _stamp(source: Shape, out: Path) -> None:
     vendor XML block no tool writes back — so a repaired clip would otherwise name no camera at all,
     which strips the provenance from a file the operator may keep for years.
     """
-    exif = shutil.which("exiftool")
+    exif = find("exiftool")
     if exif is None:  # pragma: no cover - the identify step already required it
         return
     subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
@@ -514,7 +533,7 @@ def metadata_digest(clip: Path) -> str | None:
             no metadata track at all, which is the reading that disables the guard built on it.
 
     """
-    binary = shutil.which("ffprobe")
+    binary = find("ffprobe")
     if binary is None:
         msg = "ffprobe is not installed, so no clip can be identified"
         raise RuntimeError(msg)

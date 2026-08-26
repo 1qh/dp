@@ -1,7 +1,6 @@
 # Copyright (c) dp contributors. Licensed under the MIT License.
 from __future__ import annotations
 
-import shutil
 import struct
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: metadata is copied by exiftool
 from typing import TYPE_CHECKING
@@ -10,6 +9,8 @@ import imagecodecs
 import numpy as np
 import tifffile
 from scipy import ndimage
+
+from . import video
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -130,7 +131,7 @@ def write_like(source: Path, target: Path, pixels: np.ndarray) -> None:
         extratags=extratags,
         metadata=None,
     )
-    exiftool = shutil.which("exiftool")
+    exiftool = video.find("exiftool")
     if exiftool is None:
         return
     subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]

@@ -10,7 +10,6 @@ of bytes the repair can patch in place so every other byte the converter wrote s
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] reason: the converter is a separate tool
 from concurrent.futures import (
     ProcessPoolExecutor,
@@ -20,6 +19,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import tifffile
 
+from . import video
 from .repair import PlanePlan, cropped, mosaic_page, patch_dng, plan
 
 if TYPE_CHECKING:
@@ -52,7 +52,7 @@ def convert(raws: Path, out: Path) -> int:
         RuntimeError: when the converter is absent, since a silent skip would look like success.
 
     """
-    binary = shutil.which(CONVERTER)
+    binary = video.find(CONVERTER)
     if binary is None:
         msg = f"{CONVERTER} is not installed, so no raw can be converted"
         raise RuntimeError(msg)

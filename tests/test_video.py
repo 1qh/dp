@@ -1014,18 +1014,62 @@ def test_the_written_entry_is_valid_lua(tmp_path: Path, monkeypatch: pytest.Monk
     assert done.returncode == 0, f"the entry does not parse: {done.stderr.strip()}"
 
 
-def test_a_clip_the_editor_upscales_first_is_named_rather_than_silently_missed() -> None:
-    """SuperScale runs at the MEDIA POOL, so it is upstream of everything the timeline can do.
+def test_a_clip_the_editor_upscales_is_served_the_mask_for_the_size_it_arrives_at() -> None:
+    """Super Scale runs at the MEDIA POOL, so the repair meets a picture twice the size it was shot.
 
-    The picture reaching the repair has already been re-synthesised at twice the size, so the mask —
-    written in the camera's own readout coordinates — no longer addresses the damage, and the fill
-    lands on pixels that are not defective. MEASURED on a real 8K timeline: with SuperScale on, the
-    repair changed 0 of 13736 masked pixels and the export was identical; with it off, 11682.
-
-    Nothing about that is visible to the operator, so it is refused by name.
+    A mask in the camera's own readout coordinates cannot address damage in a frame that size — the
+    fill lands on pixels that are not defective and the defects ship, with nothing to see. The damage
+    SURVIVES the upscale as fixed pattern though: measured on a real 8K export, the detector still
+    found 3017 samples holding their place across 327 frames. So it is addressable, and what it needs
+    is the mask for the mode it ARRIVES in rather than the one it was recorded in.
     """
-    masks = cli._Masks("SONY ILCE-7C 3840x2160p24")
-    upscaled = _FakeItem("test.MP4", [], _FakePool(str(Path(__file__)), scale="2"))
+    shot = video.Shape("SONY ILCE-7C", 3840, 2160, "24")
+    assert cli._upscaled(shot, _FakePool("x", scale="1")) == shot, "an unscaled clip keeps its own mode"
+    assert cli._upscaled(shot, _FakePool("x", scale="")) == shot, "an unset property is no scaling"
 
-    assert masks.for_item(upscaled) is None, "a clip the editor upscales first cannot be repaired here"
-    assert "Super Scale" in masks.why(), masks.why()
+    doubled = cli._upscaled(shot, _FakePool("x", scale="2"))
+    assert (doubled.width, doubled.height) == (7680, 4320), "the repair meets the upscaled picture"
+    assert doubled.camera == shot.camera, "it is still the same sensor"
+
+
+def test_a_tool_is_found_where_a_package_manager_puts_it_not_only_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process the OPERATOR launches inherits their shell's path; one an APPLICATION launches does not.
+
+    The editor runs this from its own menu with a minimal path, and the tools that read a clip live
+    exactly where that path does not look — so resolving only by path works from a terminal and fails
+    from the menu. It failed as `they name no camera`, which sends the operator to look at footage
+    that is perfectly fine.
+    """
+    monkeypatch.setenv("PATH", "/nowhere")
+    assert video.find("definitely-not-a-real-tool") is None, "a tool that exists nowhere is still not found"
+
+    seen: list[str | None] = []
+
+    def fake(_name: str, path: str | None = None) -> str | None:
+        seen.append(path)
+        return "/opt/homebrew/bin/ffprobe" if path is not None else None
+
+    monkeypatch.setattr(video.shutil, "which", fake)
+    assert video.find("ffprobe") == "/opt/homebrew/bin/ffprobe", "it must look beyond PATH"
+    assert seen[0] is None, "PATH is asked first, because the operator's own choice wins"
+    assert any(p and "homebrew" in p for p in seen[1:]), "then where a package manager puts one"
+
+
+def test_a_missing_tool_is_named_as_one_rather_than_blamed_on_the_clip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`they name no camera` sends the operator to inspect footage that is perfectly fine.
+
+    Reading a clip's camera needs a tool, and the same error type carries both `the tool is absent`
+    and `this clip names nothing` — so collapsing them reports a missing install as a defect in the
+    picture. The operator then has no way to reach the real cause.
+    """
+    masks = cli._Masks(None)
+    item = _FakeItem("test.MP4", [], _FakePool(str(Path(__file__))))
+
+    def absent(_clip: Path) -> video.Shape:
+        msg = "ffprobe is not installed, so no clip can be identified"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(cli.video, "identify", absent)
+    assert masks.for_item(item) is None
+    assert "not installed" in masks.why(), masks.why()
+    assert "name no camera" not in masks.why(), "a missing tool must not read as a defect in the clip"

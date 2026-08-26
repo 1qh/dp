@@ -285,6 +285,32 @@ def _sensor_confirmation(shape: video.Shape, agree: np.ndarray) -> tuple[np.ndar
     return video.sensor_sites(sensor, shape, align), align
 
 
+def _build_shape(args: argparse.Namespace, clips: list[Path]) -> video.Shape:
+    """Decide which mode the clips being learned from describe.
+
+    A clip straight from the camera names its own body and readout, and that is always preferred. A
+    clip the EDITOR wrote does not — an export carries no vendor block — so learning the damage as the
+    editor delivers it, rather than as the camera records it, needs the mode named by hand.
+
+    Returns:
+        The shape every clip in the set must share.
+
+    Raises:
+        RuntimeError: when the clips disagree, since a mask describes exactly one mode.
+
+    """
+    if args.mode:
+        first = video.geometry(clips[0])
+        return video.Shape(args.mode, first.width, first.height, first.rate)
+    shape = video.identify(clips[0])
+    for clip in clips[1:]:
+        other = video.identify(clip)
+        if other != shape:
+            msg = f"{clip.name} is {other.name}, not {shape.name}; a mask describes one mode"
+            raise RuntimeError(msg)
+    return shape
+
+
 def video_build(args: argparse.Namespace) -> int:
     """Accumulate the fixed-pattern evidence a set of clips carries, and store its mask.
 
@@ -293,12 +319,11 @@ def video_build(args: argparse.Namespace) -> int:
 
     """
     clips = sorted(args.clips)
-    shape = video.identify(clips[0])
-    for clip in clips[1:]:
-        other = video.identify(clip)
-        if other != shape:
-            sys.stderr.write(f"{clip.name} is {other.name}, not {shape.name}; a mask describes one mode\n")
-            return 1
+    try:
+        shape = _build_shape(args, clips)
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     evidence = video.accumulate(clips, shape, stride=args.stride)
     if evidence.level < video.DARK_LEVEL:
         sys.stderr.write(
@@ -412,6 +437,31 @@ def video_points(args: argparse.Namespace) -> int:
     return 0
 
 
+SMALLEST_UPSCALE = 2
+
+
+def _upscaled(shape: video.Shape, pool: Any) -> video.Shape:  # ruff: ignore[any-type]
+    """Report the mode the repair will actually MEET, rather than the one the camera recorded.
+
+    The editor's own Super Scale raises the SOURCE resolution, so it runs before the composition and
+    the picture arriving at the repair is already larger — a mask in the camera's readout coordinates
+    cannot address damage in a frame that size. The damage survives the upscale as fixed pattern, so
+    it is addressable; it simply belongs to a different mode, and that mode is what a mask is learned
+    and filed under.
+
+    Returns:
+        The shape the repair meets, which is the camera's own unless the editor upscales it first.
+
+    """
+    try:
+        factor = int(str(pool.GetClipProperty("Super Scale") or 1))
+    except ValueError:
+        factor = 1
+    if factor < SMALLEST_UPSCALE:
+        return shape
+    return video.Shape(shape.camera, shape.width * factor, shape.height * factor, shape.rate)
+
+
 class _Masks:
     """Resolve each clip's own mask, so one foreign clip cannot block the rest.
 
@@ -462,20 +512,12 @@ class _Masks:
         if not path or not Path(str(path)).is_file():
             self._note("the editor names no readable file for them", name)
             return None
-        scale = str(pool.GetClipProperty("Super Scale") or "1")
-        if scale not in {"1", ""}:
-            self._note(
-                "the editor upscales them at the source, before the repair can reach them: set Super Scale "
-                "to 'No scaling' and upscale with an EFFECT on the clip instead, which runs after the repair "
-                "and still exports in one pass",
-                name,
-            )
-            return None
         try:
-            mode = self._stated or video.identify(Path(str(path))).name
-        except RuntimeError:
-            self._note("they name no camera, so no mask can be chosen", name)
+            shape = video.identify(Path(str(path)))
+        except RuntimeError as why:
+            self._note(str(why) if "not installed" in str(why) else "they name no camera, so no mask can be chosen", name)
             return None
+        mode = self._stated or _upscaled(shape, pool).name
         mask = self._mask(mode)
         if mask is None:
             self._note(f"no mask is stored for {mode}", name)
@@ -636,6 +678,7 @@ def _video_verbs(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
     p_vbuild = sub.add_parser("video-build", help="learn which defects survive into video, from the video")
     p_vbuild.add_argument("clips", type=Path, nargs="+")
     p_vbuild.add_argument("--stride", type=int, default=4)
+    p_vbuild.add_argument("--mode", help="name the mode by hand, for footage the editor wrote rather than the camera")
     p_vbuild.set_defaults(handler=video_build)
 
     p_vcheck = sub.add_parser("video-check", help="report whether a clip still carries fixed-pattern damage")
