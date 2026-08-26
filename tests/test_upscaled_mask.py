@@ -97,3 +97,20 @@ def test_a_factor_that_differs_between_the_axes_is_refused(tmp_path: Path, monke
     write(where, "BODY 6x4p24", np.ones((4, 6), dtype=bool))
     with pytest.raises(RuntimeError, match="no video mask"):
         maps.video_mask("BODY 12x16p24")
+
+
+def test_the_listing_reports_what_an_upscaled_mode_serves_rather_than_what_is_stored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listing smaller than the repair applies is the stale-artifact failure wearing a report."""
+    where = store(tmp_path, monkeypatch)
+    native = np.zeros((4, 6), dtype=bool)
+    native[1, 2] = True
+    write(where, "BODY 6x4p24", native)
+    learned = np.zeros((8, 12), dtype=bool)
+    learned[7, 11] = True
+    write(where, "BODY 12x8p24", learned)
+    rows = dict(maps.installed())
+    assert rows["BODY 12x8p24.video"] == 5, f"listing reports {rows['BODY 12x8p24.video']}, and the repair applies 5"
+    assert rows["BODY 6x4p24.video"] == 1

@@ -187,7 +187,11 @@ def add(source: Path, reference: Path) -> tuple[Path, str]:
 
 
 def installed() -> list[tuple[str, int]]:
-    """List every camera with a map, and how many sites each map holds.
+    """List every camera with a map, and how many sites each one SERVES.
+
+    A video mode's served count is what a repair would apply, which for an upscaled mode is the
+    native mask scaled into it as well as anything learned — so a listing cannot report a smaller
+    number than the repair uses.
 
     Returns:
         One entry per installed map.
@@ -196,4 +200,10 @@ def installed() -> list[tuple[str, int]]:
     root = store()
     if not root.is_dir():
         return []
-    return [(item.stem, int(np.load(item)["mask"].sum())) for item in sorted(root.glob(f"*{SUFFIX}"))]
+    rows = []
+    for item in sorted(root.glob(f"*{SUFFIX}")):
+        stored = int(np.load(item)["mask"].sum())
+        mode = item.stem.removesuffix(".video")
+        served = int(video_mask(mode).sum()) if item.stem.endswith(".video") else stored
+        rows.append((item.stem, served))
+    return rows
