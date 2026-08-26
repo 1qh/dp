@@ -49,10 +49,7 @@ def rendered_frame(mask: np.ndarray, crop: tuple[int, int]) -> np.ndarray:
 
 def write_mask(mask: np.ndarray, path: Path) -> None:
     """Write the mask at the frame's own dimensions, one lit pixel per damaged site."""
-    height, width = mask.shape
-    with path.open("wb") as handle:
-        handle.write(b"P5\n%d %d\n255\n" % (width, height))
-        handle.write(np.where(mask, 255, 0).astype(np.uint8).tobytes())
+    Image.fromarray(np.where(mask, 255, 0).astype(np.uint8), mode="L").save(path)
 
 
 def badpixels_filename(make: str, model: str) -> str:

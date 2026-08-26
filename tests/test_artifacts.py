@@ -31,11 +31,9 @@ GRBG = np.array([[1, 0], [2, 1]])
 GBRG = np.array([[1, 2], [0, 1]])
 
 
-def read_pgm(path: Path) -> np.ndarray:
-    blob = path.read_bytes()
-    header, body = blob.split(b"255\n", 1)
-    width, height = (int(token) for token in header.split(b"\n")[1].split())
-    return np.frombuffer(body, dtype=np.uint8).reshape(height, width)
+def read_mask(path: Path) -> np.ndarray:
+    with Image.open(path) as handle:
+        return np.array(handle)
 
 
 def test_mask_artifact_is_in_the_rendered_frame_not_the_raw_one() -> None:
@@ -67,9 +65,9 @@ def test_mask_matches_the_frame_dimensions_exactly(tmp_path: Path) -> None:
     """
     mask = np.zeros((3000, 4008), dtype=bool)
     mask[7, 9] = True
-    path = tmp_path / "mask.pgm"
+    path = tmp_path / "mask.png"
     write_mask(mask, path)
-    written = read_pgm(path)
+    written = read_mask(path)
     assert written.shape == mask.shape
     assert int(written[7, 9]) == 255
     assert int(written.sum()) == 255
@@ -169,8 +167,8 @@ def test_emit_writes_its_mask_in_the_rendered_frame(tmp_path: Path, monkeypatch:
     out = tmp_path / "out"
     args = argparse.Namespace(map=map_path, reference=tmp_path / "ref.dng", outdir=out, make="Make", model="Model")
     assert cli.emit(args) == 0
-    header = (out / "mask.pgm").read_bytes().split(b"\n")[1]
-    assert header == b"6000 4000", f"emit wrote {header!r}, so the mask is not in the rendered frame"
+    with Image.open(out / "mask.png") as written:
+        assert written.size == (6000, 4000), f"emit wrote {written.size}, so the mask is not in the rendered frame"
 
 
 def test_the_overlay_collapses_a_trail_into_one_marker(tmp_path: Path) -> None:

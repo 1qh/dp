@@ -201,7 +201,7 @@ def emit(args: argparse.Namespace) -> int:
     phase = artifacts.bayer_phase(pattern, colour)
 
     rendered = artifacts.rendered_frame(mask, CROP)
-    artifacts.write_mask(rendered, args.outdir / "mask.pgm")
+    artifacts.write_mask(rendered, args.outdir / "mask.png")
     markers = artifacts.write_overlay(rendered, args.outdir / "mask_view.png")
     name = artifacts.badpixels_filename(args.make, args.model)
     count = artifacts.write_badpixels(mask, args.outdir / name)
