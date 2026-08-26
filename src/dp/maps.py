@@ -9,6 +9,7 @@ and the operator never types a path.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -80,10 +81,62 @@ def video_mask(name: str) -> np.ndarray:
 
     """
     target = video_path_for(name)
-    if not target.is_file():
-        msg = f"no video mask for {name}\n  build one with:  dp video-build <clips...>"
-        raise RuntimeError(msg)
-    return np.load(target)["mask"]
+    stored = np.load(target)["mask"] if target.is_file() else None
+    derived = _from_native(name)
+    if stored is None:
+        if derived is None:
+            msg = f"no video mask for {name}\n  build one with:  dp video-build <clips...>"
+            raise RuntimeError(msg)
+        return derived
+    if derived is None:
+        return stored
+    return stored | derived
+
+
+def _from_native(name: str) -> np.ndarray | None:
+    """Scale a native mode's mask into an upscaled mode, which is the second representation it lacks.
+
+    A mask learned from ONE upscaled export keeps only what that export's content exposed, while the
+    native mask is already confirmed against the projected sensor map. A source-level upscale carries
+    a native sample into the block the factor defines, so scaling it forward is a projection between
+    two representations of the SAME video damage rather than a guess from the sensor.
+
+    Returns:
+        The native mask scaled to this mode, or None when no native mode divides into it.
+
+    """
+    parsed = _parse_mode(name)
+    if parsed is None:
+        return None
+    camera, width, height, rate = parsed
+    for candidate in sorted(store().glob("*.video.npz")):
+        other = _parse_mode(candidate.name.removesuffix(".video.npz"))
+        if other is None:
+            continue
+        their_camera, their_width, their_height, their_rate = other
+        if their_camera != camera or their_rate != rate:
+            continue
+        if their_width >= width or width % their_width or height % their_height:
+            continue
+        if width // their_width != height // their_height:
+            continue
+        factor = width // their_width
+        native = np.load(candidate)["mask"]
+        return np.repeat(np.repeat(native, factor, axis=0), factor, axis=1)
+    return None
+
+
+def _parse_mode(name: str) -> tuple[str, int, int, int] | None:
+    """Split a mode key into the camera and the readout it names.
+
+    Returns:
+        Camera, width, height and rate, or None when the key does not carry a readout.
+
+    """
+    match = re.fullmatch(r"(.+) (\d+)x(\d+)p(\d+)", name)
+    if match is None:
+        return None
+    return str(match.group(1)), int(match.group(2)), int(match.group(3)), int(match.group(4))
 
 
 def locate(raw: Path) -> tuple[Path, str]:
